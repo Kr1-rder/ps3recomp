@@ -1,0 +1,36 @@
+name: debug-hang
+on:
+  push:
+    branches: [ debug-hang ]
+  workflow_dispatch:
+jobs:
+  hang:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Which compiler does the test use
+        shell: bash
+        run: |
+          which cc gcc clang clang-cl cl || true
+          cc --version | head -2
+      - name: Build the test with a trace of each case, as tools/test_spu_event_producers.py builds it
+        shell: bash
+        run: |
+          s=runtime/spu
+          mkdir -p out
+          sed 's|#define TEST(name) g_current = (name)|#define TEST(name) (g_current = (name), fprintf(stderr, "T: %s\\n", g_current), fflush(stderr))|' $s/tests/test_spu_lockline_peer.c > $s/tests/test_spu_lockline_peer_trace.c
+          grep -n 'define TEST' $s/tests/test_spu_lockline_peer_trace.c
+          units="spu_drain spu_lockstep spu_coherency spu_workload spurs_policy spurs_job spu_tsp_weak spu_vm_pagemap spurs_policy_blob_weak spu_interp"
+          files=""; for u in $units; do files="$files $s/$u.c"; done
+          cc -std=gnu17 -O1 -UNDEBUG -Iinclude -I$s -Iruntime/platform $s/tests/test_spu_lockline_peer_trace.c $files runtime/platform/win32_compat.c -pthread -lm -o out/events.exe
+      - name: Run it three times, 40 s each
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            echo "=== run $i"
+            timeout 40 ./out/events.exe 2>&1 | tail -12
+            echo "exit ${PIPESTATUS[0]}"
+          done
