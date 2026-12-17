@@ -14,6 +14,7 @@ jobs:
       - name: Which compiler does the test use
         shell: bash
         run: |
+          echo "NUMBER_OF_PROCESSORS=$NUMBER_OF_PROCESSORS"
           which cc gcc clang clang-cl cl || true
           cc --version | head -2
       - name: Build the test with a trace of each case, as tools/test_spu_event_producers.py builds it
@@ -31,6 +32,6 @@ jobs:
         run: |
           for i in 1 2 3; do
             echo "=== run $i"
-            timeout 40 ./out/events.exe 2>&1 | tail -12
+            time (timeout 100 ./out/events.exe 2>&1 | tail -4)
             echo "exit ${PIPESTATUS[0]}"
           done

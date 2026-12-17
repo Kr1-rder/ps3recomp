@@ -361,11 +361,21 @@ static atomic_int g_race_go, g_race_reader_done, g_race_writer_done;
 
 static void race_delay(unsigned n) { for (unsigned i = 0; i < n; i++) YieldProcessor(); }
 
+/* One step of a wait for another thread's flag. The race has three threads that wait on each other every round, 200,000
+ * rounds, and a pure spin needs a core for each of them: on a two-core runner (GitHub's private-repository Windows
+ * image) a waiter kept the core its peer needed for a whole scheduler quantum, every round, and the run took
+ * far longer than the harness's 30 s. After about 2,000 spins give the core up; with a core each this is never reached
+ * in a round, so the race is as tight as before. */
+static inline void race_wait_step(unsigned* spins)
+{
+    if (++*spins >= 2000u) { *spins = 0; SwitchToThread(); }
+}
+
 static void* race_reader(void* arg)
 {
     (void)arg;
     for (int k = 1; k <= RACE_ROUNDS; k++) {
-        while (atomic_load(&g_race_go) != k) { }
+        for (unsigned sp = 0; atomic_load(&g_race_go) != k; ) race_wait_step(&sp);
         race_delay((unsigned)(k * 7) & 31u);
         spu_atomic(&g_a, LSA_A, LINE_A, MFC_GETLLAR_CMD);
         atomic_store(&g_race_reader_done, k);
@@ -377,7 +387,7 @@ static void* race_writer(void* arg)
 {
     (void)arg;
     for (int k = 1; k <= RACE_ROUNDS; k++) {
-        while (atomic_load(&g_race_go) != k) { }
+        for (unsigned sp = 0; atomic_load(&g_race_go) != k; ) race_wait_step(&sp);
         race_delay((unsigned)(k * 13) & 31u);
         const uint8_t v = (uint8_t)(k % 255 + 1);
         if (k & 1) {
@@ -416,8 +426,9 @@ static void test_racing_write_ends_lockfree_reservation(void)
     for (int k = 1; k <= RACE_ROUNDS; k++) {
         g_a.event_status = 0;
         atomic_store(&g_race_go, k);
-        while (atomic_load(&g_race_reader_done) != k ||
-               atomic_load(&g_race_writer_done) != k) { }
+        for (unsigned sp = 0; atomic_load(&g_race_reader_done) != k ||
+                              atomic_load(&g_race_writer_done) != k; )
+            race_wait_step(&sp);
         const uint8_t v = (uint8_t)(k % 255 + 1);
         int whole = 1;
         for (int i = 0; i < 128; i++)
