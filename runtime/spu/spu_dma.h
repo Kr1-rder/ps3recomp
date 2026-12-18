@@ -25,6 +25,9 @@
 #include <stdio.h>
 #include <stdio.h>
 #include "../platform/win32_compat.h"
+#if defined(__SSE2__) || defined(_M_X64)
+#include <xmmintrin.h> /* _mm_prefetch, _MM_HINT_T0 (gcc and clang do not pull it in; MSVC does) */
+#endif
 
 #ifdef __cplusplus
 extern "C" {

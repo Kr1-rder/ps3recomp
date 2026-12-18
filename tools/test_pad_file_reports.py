@@ -4,6 +4,9 @@ import argparse,json,os,pathlib,shlex,subprocess,sys,tempfile
 r=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser();p.add_argument('--output-dir',type=pathlib.Path);a=p.parse_args()
 if os.name=='nt':print('SKIP: clock-controlled SDL HLE fixture uses POSIX toolchain');raise SystemExit(0)
+import shutil
+if not shutil.which('sdl2-config'):
+    print('FAIL: sdl2-config not found' if os.environ.get('CI') else 'SKIP: sdl2-config (SDL2 development files) not installed');raise SystemExit(1 if os.environ.get('CI') else 0)
 temporary=None if a.output_dir else tempfile.TemporaryDirectory(prefix='pad-report-fixture-')
 o=a.output_dir.resolve() if a.output_dir else pathlib.Path(temporary.name)
 o.mkdir(parents=True,exist_ok=True)

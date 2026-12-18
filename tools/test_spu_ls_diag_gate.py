@@ -35,7 +35,7 @@ HARNESS = r'''
 #include <string.h>
 #include "spu_context.h"
 
-int g_spu_ls_watch_n = 1;   /* a line is watched: the hook runs when the gate lets it */
+int g_spu_ls_watch_n;       /* a line is watched (SPU_LS_WATCH set): the hook runs when the gate lets it */
 static int s_hits;
 void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr)
 { (void)lsa; (void)is_write; (void)p; (void)pc; (void)lr; s_hits++; }
@@ -45,6 +45,7 @@ static int same(u128 a, u128 b) { return !memcmp(&a, &b, sizeof a); }
 int main(void)
 {
     static spu_context c;
+    g_spu_ls_watch_n = getenv("SPU_LS_WATCH") != NULL;
     spu_context_init(&c, 0);
     u128 v;
     for (int i = 0; i < 4; i++) v._u32[i] = 0x01020304u * (uint32_t)(i + 1);
@@ -55,7 +56,7 @@ int main(void)
     spu_ls_write128(&c, 0x110, v);
     if (!same(spu_ls_read128(&c, 0x110), v)) { printf("[FAIL] round trip at 0x110\n"); bad++; }
     if (c.ls[0x100] != 0x01 || c.ls[0x103] != 0x04) { printf("[FAIL] LS is not big-endian\n"); bad++; }
-    printf("gate=%d hits=%d\n", g_spu_ls_diag, s_hits);
+    printf("gate=%d hits=%d\n", g_spu_ls_wdiag != 0, s_hits);
     return bad;
 }
 '''
