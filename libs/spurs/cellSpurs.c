@@ -1683,6 +1683,64 @@ s32 cellSpursCreateTask2(CellSpursTaskset* taskset, u64 id_ea, u64 elf_ea,
     return rc;
 }
 
+/* (CellSpursTaskset2* taskset, CellSpursTaskId id, s32* exitCode)
+ *
+ * Waits for the task to exit, writes its exit code and marks it joined
+ * (spurs_taskset2_join in spurs_taskset.c has the error codes). Before this was
+ * implemented the import was unregistered and answered CELL_OK at once, with
+ * nothing written; God of War: Ascension calls it dozens of times at boot. */
+s32 cellSpursJoinTask2(u64 taskset_ea, u32 id, u64 exitCode_ea)
+{
+    extern int spu_taskset2_registered(uint32_t ea);
+    const u32 ts = (u32)taskset_ea;
+    return spurs_taskset2_join(ts, id, (u32)exitCode_ea, ts && spu_taskset2_registered(ts),
+                               /*wait*/1, spurs_join2_timeout_ms());
+}
+
+/* As cellSpursJoinTask2, but CELL_SPURS_TASK_ERROR_BUSY at once while the task
+ * is still running. */
+s32 cellSpursTryJoinTask2(u64 taskset_ea, u32 id, u64 exitCode_ea)
+{
+    extern int spu_taskset2_registered(uint32_t ea);
+    const u32 ts = (u32)taskset_ea;
+    return spurs_taskset2_join(ts, id, (u32)exitCode_ea, ts && spu_taskset2_registered(ts),
+                               /*wait*/0, 0);
+}
+
+/* (CellSpursTaskset2* taskset)
+ *
+ * The SDK's Destroy for a Taskset2 shuts the taskset down, waits for its tasks
+ * and deletes the two event flags cellSpursCreateTaskset2 made (+0x1898,
+ * +0x189C). Here: the wait, bounded like the join, then the flags, whose ids are
+ * cleared. Flags are left alone if tasks are still running after the wait -- a
+ * task blocked on one would otherwise wait on a destroyed object. */
+s32 cellSpursDestroyTaskset2(u64 taskset_ea)
+{
+    extern int spu_taskset2_registered(uint32_t ea);
+    const u32 ts = (u32)taskset_ea;
+    if (!ts)        return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if (ts & 0x7Fu) return CELL_SPURS_TASK_ERROR_ALIGN;
+    if (!spu_taskset2_registered(ts)) return CELL_SPURS_TASK_ERROR_STAT;
+    const u32 timeout = spurs_join2_timeout_ms();
+    if (spurs_taskset_wait_idle(ts, timeout) != 0) {
+        fprintf(stderr, "[cellSpurs] DestroyTaskset2(0x%08X): tasks still enabled after %u ms; "
+                        "its event flags are kept\n", ts, timeout);
+        return CELL_OK;
+    }
+    extern int64_t sys_event_flag_destroy(ppu_context* ctx);
+    for (u32 off = CSTS_EVENT_FLAG_ID1; off <= CSTS_EVENT_FLAG_ID2; off += 4) {
+        const u32 id = vm_read32(ts + off);
+        if (!id) continue;
+        ppu_context c;
+        memset(&c, 0, sizeof c);
+        c.gpr[3] = id;
+        sys_event_flag_destroy(&c);
+        vm_write32(ts + off, 0);
+    }
+    printf("[cellSpurs] DestroyTaskset2(0x%08X)\n", ts);
+    return CELL_OK;
+}
+
 /* The SDK's versioned taskset-attribute initializer. We forward taskset creation
  * through CreateTaskset (which ignores the attribute), so just zero the struct. */
 s32 _cellSpursTasksetAttributeInitialize(CellSpursTasksetAttribute* attr,
@@ -4792,4 +4850,16 @@ s32 cellSpursLFQueueAttachLv2EventQueue(u64 queue_ea)
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] LFQueueAttachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
+}
+
+/* (CellSpursLFQueue* queue): undoes an attach -- ports, queues and the
+ * line's detached state; see spurs_lfqueue.c. */
+s32 cellSpursLFQueueDetachLv2EventQueue(u64 queue_ea)
+{
+    extern int32_t spurs_lfqueue_detach(uint32_t q);
+    const s32 rc = spurs_lfqueue_detach((u32)queue_ea);
+    static int _n = 0;
+    if (PS3_LOG_FIRST(_n, 8))
+        printf("[cellSpurs] LFQueueDetachLv2EventQueue(q=0x%08X) -> 0x%08X\n", (u32)queue_ea, (u32)rc);
+    return rc;
 }

@@ -553,17 +553,22 @@ void spu_taskset_mark_running(uint32_t taskset_ea, uint32_t t)
      * once, so a short task can exit before that check; with 2 the creator
      * halted, and in God of War: Ascension the frame it was building never
      * finished (the FIFO park freeze). */
-static uint32_t s_ts2[16]; static int s_n_ts2;
+#define SPU_TS2_MAX 32
+static uint32_t s_ts2[SPU_TS2_MAX]; static int s_n_ts2;
 void spu_taskset2_register(uint32_t ea)
 {
     for (int i = 0; i < s_n_ts2; i++) if (s_ts2[i] == ea) return;
-    if (s_n_ts2 < 16) s_ts2[s_n_ts2++] = ea;
+    if (s_n_ts2 < SPU_TS2_MAX) s_ts2[s_n_ts2++] = ea;
+    else fprintf(stderr, "[taskset] Taskset2 0x%08X not tracked: %d already are; "
+                         "its task exits will not be seen by joins\n", ea, SPU_TS2_MAX);
 }
 static int spu_taskset_is_v2(uint32_t ea)
 {
     for (int i = 0; i < s_n_ts2; i++) if (s_ts2[i] == ea) return 1;
     return 0;
 }
+/* For cellSpursJoinTask2: whether ea is a Taskset2 whose exits are recorded. */
+int spu_taskset2_registered(uint32_t ea) { return spu_taskset_is_v2(ea); }
 void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
 {
     extern uint8_t* vm_base;
