@@ -1061,6 +1061,20 @@ static void pad_shutdown_backend(void)
 #endif
 }
 
+#else /* !PAD_BACKEND_XINPUT */
+
+/* The shared poll/report code below uses these. The real ones live in the
+ * XInput block (Windows); elsewhere there is no sampler thread, no flick
+ * hold and no device override, so they are inert. */
+#define PAD_FLICK_REACH 114
+enum { PAD_DEV_AUTO, PAD_DEV_PAD, PAD_DEV_KEYBOARD, PAD_DEV_NONE };
+static int    s_sampling;
+static u16    s_latch_buttons[PAD_MAX_HOST_PORTS];
+static struct { u8 rx, ry; int reach; u8 hold_rx, hold_ry; int hold; } s_flick[PAD_MAX_HOST_PORTS];
+static int pad_device(void) { return getenv("PAD_NO_HOST") ? PAD_DEV_NONE : PAD_DEV_AUTO; }
+static int pad_flick_hold(void) { return 0; }
+static float pad_stick_full(void) { return 1.0f; }
+
 #endif /* PAD_BACKEND_XINPUT */
 
 /* ---------------------------------------------------------------------------
