@@ -46,11 +46,18 @@ jobs:
           ninja --version
           cmake --version
 
+      # windows-latest is now the windows-2025-vs2026 image: VS 18's MSVC STL
+      # (14.52) static-asserts "expected Clang 22 or newer" (STL1000) while the
+      # image's LLVM is clang 20.1.8, so every C++ file (rsx_sl.cpp,
+      # rsx_shader_msl.cpp) failed in runs 50189559894 and 50091465042. This
+      # define is Microsoft's documented opt-out for exactly that pairing. Drop
+      # it once the image ships clang >= 22. Alternative: pin windows-2022.
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_C_COMPILER=clang-cl
           -DCMAKE_CXX_COMPILER=clang-cl
+          -DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
 
       - name: Build

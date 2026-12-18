@@ -6,11 +6,17 @@
 # from silently re-breaking the POSIX paths.
 name: macOS
 
+# Manual only on this fork. Every push to main was cancelled after 1-2 s with
+# "The configuration 'macos-14-arm64-us-default' is not supported" (runs
+# 50189559976, 50091464860): the account cannot get that macOS runner, so the
+# job never starts and only adds a red mark. Restore the push/pull_request
+# triggers below once the runner is available (or on the upstream repo).
+# Note: the Linux build break in libs/input/cellPad.c would hit this job too.
 on:
-  push:
-    branches: [ master, main ]
-  pull_request:
   workflow_dispatch:
+  # push:
+  #   branches: [ master, main ]
+  # pull_request:
 
 jobs:
   build:
