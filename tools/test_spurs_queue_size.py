@@ -5,6 +5,8 @@ from pathlib import Path
 import platform
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # tools/ also under python -I
 from gen_hle_nids import scan
 from nid_database import compute_nid
 root=Path(__file__).resolve().parents[1]

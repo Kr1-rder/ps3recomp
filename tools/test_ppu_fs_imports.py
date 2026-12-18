@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # tools/ also under python -I
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TOOLS)
 FIXTURE = os.path.join(ROOT, "runtime", "ppu", "tests", "test_fs_imports.cpp")
