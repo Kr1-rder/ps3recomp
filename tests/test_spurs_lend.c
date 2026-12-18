@@ -79,14 +79,14 @@ int main(void)
 
     const u32 en = vm_read32(EA + SPURS_WKL_ENABLED);
     int asked;
-    assert(spurs_claim(si, 2, 5, en, 0, 31, &asked) == 0);                      /* General6: kept off */
-    assert(spurs_claim(si, 8, 5, en, 0, 31, &asked) == ((0x10u - 8) << 4) && asked);
-    assert(spurs_claim(si, 6, 5, en, 0, 31, &asked) == ((0x10u - 2) << 4));     /* Batch 2: below audio's 1 */
-    assert(spurs_claim(si, 1, 5, en, 0, 31, &asked) == ((0x10u - 2) << 4));     /* HighestPrio6 1 there: made 2 */
-    assert(spurs_claim(si, 1, 4, en, 0, 31, &asked) == ((0x10u - 1) << 4));     /* SPU 4: its own 1 */
-    assert(spurs_claim(si, 19, 5, en, 0, 31, &asked) == 0);                     /* the title's 0 there stands */
-    assert(spurs_claim(si, 7, 5, en, 0, 31, &asked) == ((0x10u - 1) << 4));
-    assert(spurs_claim(si, 2, 4, en, 0, 31, &asked) == ((0x10u - 11) << 4) && asked);   /* other SPUs as before */
+    assert(spurs_claim(si, 2, 5, 0, en, 0, 31, &asked) == 0);                      /* General6: kept off */
+    assert(spurs_claim(si, 8, 5, 0, en, 0, 31, &asked) == ((0x10u - 8) << 4) && asked);
+    assert(spurs_claim(si, 6, 5, 0, en, 0, 31, &asked) == ((0x10u - 2) << 4));     /* Batch 2: below audio's 1 */
+    assert(spurs_claim(si, 1, 5, 0, en, 0, 31, &asked) == ((0x10u - 2) << 4));     /* HighestPrio6 1 there: made 2 */
+    assert(spurs_claim(si, 1, 4, 0, en, 0, 31, &asked) == ((0x10u - 1) << 4));     /* SPU 4: its own 1 */
+    assert(spurs_claim(si, 19, 5, 0, en, 0, 31, &asked) == 0);                     /* the title's 0 there stands */
+    assert(spurs_claim(si, 7, 5, 0, en, 0, 31, &asked) == ((0x10u - 1) << 4));
+    assert(spurs_claim(si, 2, 4, 0, en, 0, 31, &asked) == ((0x10u - 11) << 4) && asked);   /* other SPUs as before */
     puts("SPURS lend: the reserved SPU takes lent workloads below the reserved one, the rest as before PASS");
 
     /* SPU 5 idle: General6 alone is asked for and may not take it... */

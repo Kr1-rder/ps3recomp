@@ -20,6 +20,8 @@ uint32_t g_ww_lo, g_ww_hi;
 void ppu_resv_break_store(uint64_t ea) {(void)ea;}
 int spu_coh_is_reserved(uint32_t ea) {(void)ea; return 0;}
 void spu_lockline_lock(void) {}
+void spu_lockline_lock_ea(uint32_t ea, uint32_t len) {(void)ea;(void)len;}
+void spu_lockline_unlock_ea(uint32_t ea, uint32_t len) {(void)ea;(void)len;}
 void spu_lockline_unlock(void) {}
 void spu_coh_notify_write(uint32_t ea) {(void)ea;}
 void ps3_ww_report_inline(uint32_t ea,uint64_t value,int width) {(void)ea;(void)value;(void)width;}

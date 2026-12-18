@@ -86,19 +86,19 @@ int main(void)
     const u32 en = vm_read32(EA + SPURS_WKL_ENABLED);
 
     int asked;
-    assert(spurs_claim(si, 19, 0, en, 0, 31, &asked) == (13u << 4) && asked);
-    assert(spurs_claim(si, 2, 0, en, 0, 31, &asked) == (3u << 4) && asked);
-    assert(spurs_claim(si, 2, 0, en, 0, 2, &asked) == ((3u << 4) | 4));      /* its SPU ran it last */
-    assert(spurs_claim(si, 19, 4, en, 0, 31, &asked) == 0);                   /* priority 0 on SPU 4 */
-    assert(spurs_claim(si, 19, 0, en, 4, 31, &asked) == (13u << 4) && !asked); /* ready 4 = 4 SPUs */
-    assert(spurs_claim(si, 19, 0, en, 8, 31, &asked) == 0);                   /* at its maximum */
-    assert(spurs_claim(si, 8, 0, en, 0, 31, &asked) == (8u << 4) && !asked);
+    assert(spurs_claim(si, 19, 0, 0, en, 0, 31, &asked) == (13u << 4) && asked);
+    assert(spurs_claim(si, 2, 0, 0, en, 0, 31, &asked) == (3u << 4) && asked);
+    assert(spurs_claim(si, 2, 0, 0, en, 0, 2, &asked) == ((3u << 4) | 4));      /* its SPU ran it last */
+    assert(spurs_claim(si, 19, 4, 0, en, 0, 31, &asked) == 0);                   /* priority 0 on SPU 4 */
+    assert(spurs_claim(si, 19, 0, 0, en, 4, 31, &asked) == (13u << 4) && !asked); /* ready 4 = 4 SPUs */
+    assert(spurs_claim(si, 19, 0, 0, en, 8, 31, &asked) == 0);                   /* at its maximum */
+    assert(spurs_claim(si, 8, 0, 0, en, 0, 31, &asked) == (8u << 4) && !asked);
     vm_write16(EA + SPURS_WKL_SIGNAL1, 0x0080);                               /* wid 8's signal bit */
-    assert(spurs_claim(si, 8, 0, en, 0, 31, &asked) && asked);
+    assert(spurs_claim(si, 8, 0, 0, en, 0, 31, &asked) && asked);
     vm_write16(EA + SPURS_WKL_SIGNAL1, 0);
     vm_base[EA + SPURS_WKL_FLAG_RECV] = 8;
     vm_write32(EA + SPURS_WKL_FLAG_WORD, 0);                                  /* the flag pulled to 0 */
-    assert(spurs_claim(si, 8, 0, en, 0, 31, &asked) && asked);
+    assert(spurs_claim(si, 8, 0, 0, en, 0, 31, &asked) && asked);
     vm_base[EA + SPURS_WKL_FLAG_RECV] = 0xFF;
     vm_write32(EA + SPURS_WKL_FLAG_WORD, 0xFFFFFFFFu);
     puts("SPURS claim: priority weight, ready count against contention, signal, flag, maximum PASS");

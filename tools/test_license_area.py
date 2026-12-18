@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory(prefix="license-area-") as temporary:
         "-ffunction-sections", "-fdata-sections", "-I" + str(root / "include"),
         str(root / "libs/system/tests/test_license_area.c"),
         str(root / "libs/system/cellSysutil.c"),
+        str(root / "runtime/settings/ps3_settings.c"),
         "-pthread", gc_flag, "-o", str(binary),
         *(["-framework", "CoreFoundation"] if sys.platform == "darwin" else []),   # cellSysutil.c reads the host language
     ], check=True, timeout=60, env=env, cwd=temporary)

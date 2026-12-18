@@ -43,6 +43,9 @@ uint8_t* vm_base = g_guest_mem;
  * and PPU-vs-PPU reservation breaking is a different mechanism. */
 uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
 int      g_resv_store_active = 0;
+/* spu_channels.c is not linked here: the runtime's switches all on, as it has them by default. */
+volatile int g_spu_rt_turn = 1;
+int spu_rt_follows(int which) { (void)which; return 0; }
 void ppu_resv_break_store(uint64_t ea) { (void)ea; }
 void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width)
 {

@@ -91,6 +91,26 @@ class Ports(unittest.TestCase):
         self.addCleanup(c.close)
         self.assertEqual(c.recv()[0], srvmod.WELCOME)
 
+    def test_tcp_bind_refused_is_retried_too(self):
+        real = asyncio.start_server
+        calls = []
+
+        async def flaky(*a, **k):
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError(13, "forbidden (WSAEACCES)")
+            return await real(*a, **k)
+        with mock.patch.object(asyncio, "start_server", flaky):
+            srv = srvmod.start(port=0, log=lambda t: None)
+        self.addCleanup(srv.stop)
+        self.assertEqual(len(calls), 3)
+
+    def test_gives_up_after_the_attempts(self):
+        tried = []
+        with refusing_udp(False, tried), self.assertRaises(PermissionError):
+            srvmod.start(port=0, log=lambda t: None)
+        self.assertEqual(len(tried), srvmod.ATTEMPTS)
+
     def test_a_port_asked_for_stays(self):
         s = socket.socket()
         s.bind(("127.0.0.1", 0))

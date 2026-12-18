@@ -261,6 +261,9 @@ class Server:
         p.activated.clear()
 
 
+ATTEMPTS = 50  # tries at a port of the system's choosing
+
+
 class Running:
     """The server on an event loop of its own (a thread); port the one it took (TCP and UDP)."""
 
@@ -275,18 +278,25 @@ class Running:
             # TCP and UDP on one number. With a port of the system's choosing (0) the number TCP got may be one UDP
             # cannot have (Windows keeps ranges of ports by protocol, for Hyper-V and the like): then another. A port
             # asked for is not changed: players elsewhere are told it.
-            for attempt in range(1 if port else 20):
-                self.server = await asyncio.start_server(lambda r, w: Player(self.srv, r, w).run(), host, port)
-                self.port = self.server.sockets[0].getsockname()[1]
+            # Either bind can be refused with a port the other took: WSAEACCES (10013, a port excluded for the
+            # protocol, or held by a socket with exclusive use) or WSAEADDRINUSE. So the TCP bind is inside the
+            # retry too, and each try asks for a fresh number.
+            attempts = 1 if port else ATTEMPTS
+            for attempt in range(attempts):
+                self.server = None
                 try:
+                    self.server = await asyncio.start_server(lambda r, w: Player(self.srv, r, w).run(), host, port)
+                    self.port = self.server.sockets[0].getsockname()[1]
                     self.udp, _ = await self.loop.create_datagram_endpoint(lambda: Udp(self.srv),
                                                                            local_addr=(host, self.port))
                     break
                 except OSError:
-                    self.server.close()
-                    await self.server.wait_closed()
-                    if port or attempt == 19:
+                    if self.server is not None:
+                        self.server.close()
+                        await self.server.wait_closed()
+                    if attempt == attempts - 1:
                         raise
+                    await asyncio.sleep(0.01)
             self.srv.udp_port = self.port
 
         def run():
@@ -304,6 +314,8 @@ class Running:
         self.thread.start()
         ready.wait(10)
         if self.error:
+            self.thread.join(5)
+            self.loop.close()
             raise self.error
 
     def stop(self):

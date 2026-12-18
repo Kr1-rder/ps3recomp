@@ -737,8 +737,13 @@ static int copy_host_file(const char* src, const char* dst)
         _utime(dst, &ub);
 #else
         struct utimbuf ub;
-        ub.actime = st.st_atime;
-        ub.modtime = st.st_mtime;
+#ifdef __APPLE__
+        ub.actime = st.st_atimespec.tv_sec;      /* st_atime is #undef'd above (CellSaveData*Stat members) */
+        ub.modtime = st.st_mtimespec.tv_sec;
+#else
+        ub.actime = st.st_atim.tv_sec;
+        ub.modtime = st.st_mtim.tv_sec;
+#endif
         utime(dst, &ub);
 #endif
     }

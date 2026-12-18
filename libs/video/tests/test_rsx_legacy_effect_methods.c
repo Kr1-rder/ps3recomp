@@ -26,6 +26,7 @@
 #include <string.h>
 
 uint32_t ppu_hle_inject_base;
+const struct rsx_inline_src* g_rsx_inline;   /* rsx_vertex_fetch.c, not linked here */
 void ps3_ms(const char* key) { (void)key; }
 uint32_t gcm_io_offset_to_ea(uint32_t io) { return 0x10000000u + io; }
 unsigned long long ps3_ms_now(void) { return 1234; }
