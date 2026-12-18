@@ -141,7 +141,13 @@ int main(void)
     CHECK_EQ_U32(spurs_taskset2_join(0, 0, OUT, 1, 1, 0), E_NULL);
     CHECK_EQ_U32(spurs_taskset2_join(TS + 0x40, 0, OUT, 1, 1, 0), E_ALIGN);
     CHECK_EQ_U32(spurs_taskset2_join(TS, 128, OUT, 1, 1, 0), E_INVAL);
-    CHECK_EQ_U32(spurs_taskset2_join(TS_V1, 0, OUT, 0, 1, 0), E_SRCH);
+    /* A taskset not tracked as a Taskset2 (e.g. past the register table):
+     * CELL_OK at once with nothing written, as before the import existed --
+     * not SRCH, which would fail a join the PS3 completes. */
+    g_guest_mem[OUT] = 0x33; g_guest_mem[OUT + 1] = 0x33; g_guest_mem[OUT + 2] = 0x33; g_guest_mem[OUT + 3] = 0x33;
+    CHECK_EQ_U32(spurs_taskset2_join(TS_V1, 0, OUT, 0, 1, 0), 0);
+    CHECK_EQ_U32(spurs_taskset2_join(TS_V1, 0, OUT, 0, 0, 0), 0);
+    CHECK_EQ_U32(rd_be32(OUT), 0x33333333u);
 
     /* No task by that id. */
     CHECK_EQ_U32(spurs_taskset2_join(TS, 5, OUT, 1, 1, 0), E_SRCH);

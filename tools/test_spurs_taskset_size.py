@@ -27,6 +27,10 @@ void spu_coh_notify_write(uint32_t ea) {(void)ea;}
 void ps3_ww_report_inline(uint32_t ea,uint64_t value,int width) {(void)ea;(void)value;(void)width;}
 void spu_taskset2_register(uint32_t ea) {(void)ea;}
 void spu_taskset_register(uint32_t ea) {(void)ea;}
+/* No Taskset2 is tracked here (the register above records nothing). */
+int spu_taskset2_registered(uint32_t ea) {(void)ea; return 0;}
+static int s_flag_destroys;
+int64_t sys_event_flag_destroy(ppu_context* c) {(void)c; s_flag_destroys++; return 0;}
 int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init) {
     vm_write32(id_out, 7u); (void)init; return 0; }
 static _Alignas(128) uint8_t memory[0x10000];
@@ -83,6 +87,11 @@ int main(void) {
     expect(vm_read32(0x4000+CSTS_EVENT_FLAG_ID1)==7 && vm_read32(0x4000+CSTS_EVENT_FLAG_ID2)==7,
            "taskset2 carries its two event flags");
     clean(0x2900);
+    /* DestroyTaskset2 on a Taskset2 the runtime does not track: CELL_OK as
+     * before the import existed, not STAT, and its event flags left alone. */
+    expect(cellSpursDestroyTaskset2(0x4000)==0,"untracked taskset2 destroy answers CELL_OK");
+    expect(s_flag_destroys==0 && vm_read32(0x4000+CSTS_EVENT_FLAG_ID1)==7 &&
+           vm_read32(0x4000+CSTS_EVENT_FLAG_ID2)==7,"untracked taskset2 destroy keeps its flags");
     expect((uint32_t)cellSpursCreateTaskset2(spurs,PTR(CellSpursTaskset,0x4040),0)==
            (uint32_t)CELL_SPURS_TASK_ERROR_ALIGN,"taskset2 alignment");
     puts("PASS: real taskset requested-size retention and initialization");

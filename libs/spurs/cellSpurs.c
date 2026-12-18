@@ -1720,7 +1720,10 @@ s32 cellSpursDestroyTaskset2(u64 taskset_ea)
     const u32 ts = (u32)taskset_ea;
     if (!ts)        return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     if (ts & 0x7Fu) return CELL_SPURS_TASK_ERROR_ALIGN;
-    if (!spu_taskset2_registered(ts)) return CELL_SPURS_TASK_ERROR_STAT;
+    /* Not tracked (most likely past spu_taskset2_register's table): as the
+     * join, answer what the import did before it was implemented -- CELL_OK,
+     * nothing waited for or destroyed. */
+    if (!spu_taskset2_registered(ts)) return CELL_OK;
     const u32 timeout = spurs_join2_timeout_ms();
     if (spurs_taskset_wait_idle(ts, timeout) != 0) {
         fprintf(stderr, "[cellSpurs] DestroyTaskset2(0x%08X): tasks still enabled after %u ms; "
