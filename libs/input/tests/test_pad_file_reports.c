@@ -7,6 +7,10 @@ static int fixture_clock_gettime(clockid_t id,struct timespec* ts)
 { (void)id;ts->tv_sec=fake_ms/1000;ts->tv_nsec=(fake_ms%1000)*1000000;return 0; }
 #define clock_gettime fixture_clock_gettime
 #include "../cellPad.c"
+/* the system-dialog overlay is not linked into this fixture */
+int ps3_sysdlg_active(void) { return 0; }
+void ps3_sysdlg_pad(uint32_t b, int lx) { (void)b; (void)lx; }
+void ps3_sysdlg_watch(uint32_t b) { (void)b; }
 #undef clock_gettime
 #include <assert.h>
 #include <sys/mman.h>
