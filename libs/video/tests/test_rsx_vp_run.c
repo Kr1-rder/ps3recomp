@@ -89,6 +89,9 @@ int main(void)
             a.vp_dirty = b.vp_dirty = 0;
             a.vertex_constants_dirty = b.vertex_constants_dirty = 0;
         }
+        /* vertex_constants_gen comes from one process-wide counter, so the two states
+         * never hold the same number; the rest of the state must still match. */
+        a.vertex_constants_gen = b.vertex_constants_gen = 0;
         if (memcmp(&a, &b, sizeof a) != 0) {
             printf("[FAIL] state differs after step %d (kind %u, took %d)\n", it, kind, took);
             fails++;
