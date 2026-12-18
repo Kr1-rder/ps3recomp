@@ -24,13 +24,16 @@ def function(name):
         end += 1
     return source[match.start():end]
 
-tables = re.search(r'^static uint32_t s_ts2\[16\];.*$', source, re.M)
+tables = re.search(r'^static uint32_t s_ts2\[(\w+)\];.*$', source, re.M)
 if not tables:
     raise AssertionError('Missing production table s_ts2')
+# The table's size may be a named constant (SPU_TS2_MAX): take its #define along.
+size = re.search(r'^#define\s+' + re.escape(tables.group(1)) + r'\b.*$', source, re.M)
+table_text = (size.group(0) + '\n' if size else '') + tables.group(0)
 functions = '\n'.join(function(name) for name in
                       ['spu_taskset2_register', 'spu_taskset_is_v2', 'spu_taskset2_set_exit'])
 fixture = (root / 'runtime/spu/tests/test_spu_taskset2_exit_slot.c').read_text()
-fixture = fixture.replace('/* PRODUCTION_FUNCTIONS */', tables.group(0) + '\n' + functions)
+fixture = fixture.replace('/* PRODUCTION_FUNCTIONS */', table_text + '\n' + functions)
 with tempfile.TemporaryDirectory(prefix='spu-taskset2-exit-slot-') as tmp:
     c = Path(tmp) / 'test.c'
     binary = Path(tmp) / 'test'
