@@ -390,9 +390,29 @@ static void test_nv0039_fifo(void)
     s_fifo_getoff = 0; s_put = 0;
     vm_write32(ctrl + 4, 0);
 
-    /* No SET_OBJECT seen: the eight-word run is a copy, the 3D path sees none of it. */
+    /* By default (GCM_NV0039_SNIFF unset) and no SET_OBJECT seen, subchannel 1
+     * is NV4097 as before the 2D engine existed: an eight-word run at 0x030C
+     * (here ALPHA_REF..STENCIL_TEST_ENABLE from a title's state writer) is 3D
+     * state, delivered whole, and nothing is copied. */
     fill(1, 0xD000, 0x100, 21);
     memset(at(1, 0xE000), 0, 0x100);
+    unsetenv("GCM_NV0039_SNIFF");
+    s_nv0039_sniff = -1;
+    s_3d_n = 0;
+    emit_transfer(0xD000, 0xE000, 0x20, 0x20, 0x20, 4);
+    run_fifo();
+    {
+        int untouched = 1, as3d = 0;
+        for (u32 i = 0; i < 0x80; i++) untouched &= *at(1, 0xE000 + i) == 0;
+        for (u32 i = 0; i < s_3d_n && i < 64; i++) as3d += s_3d_m[i] >= 0x030C && s_3d_m[i] <= 0x0328;
+        check(untouched && as3d == 8 && s_fifo_getoff == s_put,
+              "FIFO: by default an unbound subchannel 1's 0x030C run is NV4097 state, not a copy");
+    }
+
+    /* GCM_NV0039_SNIFF=1, no SET_OBJECT seen: the eight-word run is a copy,
+     * the 3D path sees none of it. */
+    setenv("GCM_NV0039_SNIFF", "1", 1);
+    s_nv0039_sniff = -1;
     s_3d_n = 0;
     emit_transfer(0xD000, 0xE000, 0x20, 0x20, 0x20, 4);
     run_fifo();
@@ -557,6 +577,20 @@ static void test_nv309e(void)
         for (u32 x = 0; x < 4; x++) ok &= vm_read32(LOCAL_BASE + LIN + y * 64 + x * 4) == pix(x, y);
     for (u32 i = 0; i < 0x40; i++) ok &= *at(1, SURF + i) == 0;
     check(ok, "NV3089 with the 2D surface handle writes linearly, not into NV309E");
+
+    /* The swizzled surface handle but no NV309E SET_FORMAT ever seen (NV309E
+     * bound where gcm_2d_method does not look for it): nothing is written at
+     * NV309E's offset 0 -- the old reading, a linear blit, applies. */
+    s_nv309e.active = 0; s_nv309e.fmt = 0; s_nv309e.offset = 0;
+    const u32 sentinel = vm_read32(LOCAL_BASE + 0);
+    vm_write32(LOCAL_BASE + 0, 0x5A5A5A5Au);
+    memset(at(1, LIN), 0, 0x400);
+    nv3089(GCM_CONTEXT_SWIZZLE2D, 3, 0, 0, 0, (4u << 16) | 4u, 1, 64, 64, SRC_PITCH, SRC, 0);
+    ok = vm_read32(LOCAL_BASE + 0) == 0x5A5A5A5Au;
+    for (u32 y = 0; y < 4; y++)
+        for (u32 x = 0; x < 4; x++) ok &= vm_read32(LOCAL_BASE + LIN + y * 64 + x * 4) == pix(x, y);
+    vm_write32(LOCAL_BASE + 0, sentinel);
+    check(ok, "NV3089 with the swizzle handle and no NV309E state: linear, local offset 0 untouched");
 }
 
 int main(void)
