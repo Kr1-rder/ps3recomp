@@ -101,6 +101,19 @@ int main(void)
     for (uint32_t o = 0; o < 128; o++)
         assert(vm_base[Q + o] == (o == 0x22 ? 0x7E : o == 0x27 ? 3 : 0));
 
+    /* The same with an eaSignal that points off the VM (a taskset-style
+     * owner, low nibble clear): nothing to undo, so it is not followed. */
+    memset(vm_base + Q, 0, 128);
+    vm_write32(Q + 0x24, 3);
+    vm_write64(Q + 0x70, 0xFFFFF000u);
+    assert(spurs_lfqueue_detach(Q) == 0);
+    memset(vm_base + Q, 0, 128);
+    vm_write32(Q + 0x24, 1);
+    vm_write32(Q + 0x20, 2);
+    vm_write64(Q + 0x70, 0xFFFFF000u);
+    assert(spurs_lfqueue_detach(Q) == 0);
+    assert(log_buf[0] == 0);
+
     puts("test_lfqueue_detach: ok");
     return 0;
 }

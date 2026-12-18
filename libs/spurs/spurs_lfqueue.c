@@ -58,19 +58,26 @@ static void lfq_drop_ppu_port(uint32_t port)
     lfq_syscall1(sys_event_port_destroy, port, 0);
 }
 
+/* The owner's CellSpurs. Read only once there is something to undo: the
+ * runtime's own attach records nothing, and its line is then not looked
+ * through, so a stray eaSignal cannot send the read off the VM. */
+static uint32_t lfq_owner_spurs(uint32_t owner)
+{
+    return (owner & 0xFu) ? (owner & ~0xFu) : (owner ? vm_read32(owner + 0x64) : 0);
+}
+
 int32_t spurs_lfqueue_detach(uint32_t q)
 {
     if (!q)       return (int32_t)0x80410911u;
     if (q & 0x7F) return (int32_t)0x80410910u;
     const int any2any = vm_read32(q + 0x24) == 3u;
-    const uint32_t owner = vm_read32(q + 0x74);
-    const uint32_t spurs = (owner & 0xFu) ? (owner & ~0xFu) : (owner ? vm_read32(owner + 0x64) : 0);
 
     if (any2any) {
         const uint8_t sp0 = vm_read8(q + 0x20), sp1 = vm_read8(q + 0x21);
         const uint32_t eq0 = vm_read32(q + 0x78), eq1 = vm_read32(q + 0x7C);
         if (sp0 == 0xFF && sp1 == 0xFF) return (int32_t)0x8041090Fu;
         if (!eq0 && !eq1) return 0;   /* an attach that recorded nothing: nothing to undo */
+        const uint32_t spurs = lfq_owner_spurs(vm_read32(q + 0x74));
         const uint32_t ppu0 = vm_read32(q + 0x28);
         const uint32_t ppu1 = ((uint32_t)vm_read16(q + 0x30) << 16) | vm_read16(q + 0x50);
         lfq_drop_ppu_port(ppu0);
@@ -91,6 +98,7 @@ int32_t spurs_lfqueue_detach(uint32_t q)
         const uint32_t eq = (uint32_t)vm_read64(q + 0x78);
         if (sp == 0xFFFFFFFFu) return (int32_t)0x8041090Fu;
         if (!eq) return 0;
+        const uint32_t spurs = lfq_owner_spurs(vm_read32(q + 0x74));
         if (spurs) cellSpursDetachLv2EventQueue((void*)(uintptr_t)spurs, (uint8_t)sp);
         lfq_syscall1(sys_event_queue_destroy, eq, 0);
         vm_write32(q + 0x20, 0xFFFFFFFFu);

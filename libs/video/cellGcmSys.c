@@ -1651,7 +1651,9 @@ static int nv3089_dst_swizzled(u32 out_w, u32 out_h)
     static int en = -1;
     if (en < 0) { const char* e = getenv("NV309E_BLIT"); en = e ? atoi(e) : 1; }
     if (!en) return 0;
-    if (s_nv3089.dst_surf == GCM_CONTEXT_SWIZZLE2D) return 1;
+    /* No NV309E SET_FORMAT seen (NV309E bound where gcm_2d_method does not
+     * look for it): no surface to write, so the old reading, which is 0. */
+    if (s_nv3089.dst_surf == GCM_CONTEXT_SWIZZLE2D) return s_nv309e.active;
     if (s_nv3089.dst_surf == GCM_CONTEXT_SURFACE2D) return 0;
     const u32 l2w = (s_nv309e.fmt >> 16) & 0xFF, l2h = (s_nv309e.fmt >> 24) & 0xFF;
     return (s_nv3089.fmt & 0xFF) == 3u && s_nv309e.active && s_nv309e.offset &&
@@ -2013,14 +2015,21 @@ static int gcm_subch1_is_3d(void)
  * NV4097 state those would be ALPHA_REF through STENCIL_TEST_ENABLE in a
  * single run, which libgcm's 3D setters never emit together. On a subchannel 1
  * not known to be NV4097, such a run is taken as an NV0039 copy.
- * GCM_NV0039_SNIFF=0 turns that off (GCM_SUBCH1_2D=1 still routes every
- * subchannel-1 method to the 2D engines). */
+ *
+ * Off by default; GCM_NV0039_SNIFF=1 turns it on (GCM_SUBCH1_2D=1 still routes
+ * every subchannel-1 method to the 2D engines). God of War: Ascension drives
+ * NV4097 on subchannel 1 without a SET_OBJECT this walker sees, and a title's
+ * own state writer that flushes a dirty register range as one run emits
+ * exactly ALPHA_REF..STENCIL_TEST_ENABLE whenever those are the first and last
+ * dirty registers. Taken as a copy, that run's blend/stencil state would never
+ * reach the renderer and the copy would run on blend values (offset_out =
+ * BLEND_ENABLE, line_count = BLEND_EQUATION) over local memory. */
+static int s_nv0039_sniff = -1;
 static int gcm_nv0039_burst(u32 subch, u32 type, u32 method, u32 count)
 {
-    static int en = -1;
     if (subch != 1 || type != 0 || method != 0x030Cu || count != 8u) return 0;
-    if (en < 0) { const char* e = getenv("GCM_NV0039_SNIFF"); en = e ? atoi(e) : 1; }
-    return en && !gcm_subch1_is_3d();
+    if (s_nv0039_sniff < 0) { const char* e = getenv("GCM_NV0039_SNIFF"); s_nv0039_sniff = e ? atoi(e) : 0; }
+    return s_nv0039_sniff && !gcm_subch1_is_3d();
 }
 
 /* While subchannel 1 is routed as NV4097, its 0x0180..0x0188 words are

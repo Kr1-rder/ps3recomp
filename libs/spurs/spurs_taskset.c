@@ -192,7 +192,20 @@ int32_t spurs_taskset2_join(uint32_t taskset_ea, uint32_t task, uint32_t exit_co
     if (!taskset_ea)            return (int32_t)0x80410911u;   /* NULL_POINTER */
     if (taskset_ea & 0x7Fu)     return (int32_t)0x80410910u;   /* ALIGN */
     if (task >= 128)            return (int32_t)0x80410902u;   /* INVAL */
-    if (!is_v2)                 return (int32_t)0x80410905u;   /* SRCH */
+    if (!is_v2) {
+        /* Not a Taskset2 the runtime tracks: most likely one past
+         * spu_taskset2_register's table (it is never shrunk), whose exits are
+         * not recorded. SRCH there would fail a join the PS3 completes, so
+         * answer what the import did before it was implemented: CELL_OK, no
+         * wait, nothing written. */
+        static int said;
+        if (!said) {
+            said = 1;
+            fprintf(stderr, "[cellSpurs] JoinTask2(taskset=0x%08X id=%u): not a tracked Taskset2; "
+                            "CELL_OK without waiting\n", taskset_ea, task);
+        }
+        return 0;
+    }
     const uint64_t t0 = spurs_join2_now_ms();
     int warned = 0;
     for (;;) {

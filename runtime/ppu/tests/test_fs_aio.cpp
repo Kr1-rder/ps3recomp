@@ -173,6 +173,18 @@ int main(int argc, char** argv)
     rc = aio_write(77, 0, 16);
     CHECK(rc == 0 && g_cb_calls == 1 && (uint32_t)g_cb[1] == 0x8001002Au,
           "an fd that is not open: CELL_FS_EBADF (err 0x%08X)", (uint32_t)g_cb[1]);
+    /* A buffer past the end of guest memory: nothing written, no read off
+     * the VM (ppu_vm_size - buf used to wrap to ~2^64 bytes). */
+    g_cb_calls = 0;
+    wr32(AIO + 0x00, wfd); wr64(AIO + 0x08, 0x1000); wr32(AIO + 0x10, ppu_vm_size + 0x1000u); wr64(AIO + 0x18, 16);
+    {
+        ppu_context c; memset(&c, 0, sizeof c);
+        c.gpr[3] = AIO; c.gpr[4] = IDP; c.gpr[5] = CB;
+        cellFsAioWrite(&c);
+        rc = (uint32_t)c.gpr[3];
+    }
+    CHECK(rc == 0 && g_cb_calls == 1 && g_cb[3] == 0,
+          "a buffer past guest memory writes nothing (size %llu)", (unsigned long long)g_cb[3]);
     g_ps3_guest_caller = nullptr;
     memset(&ctx, 0, sizeof ctx); ctx.gpr[3] = wfd;
     cellFsClose(&ctx);
