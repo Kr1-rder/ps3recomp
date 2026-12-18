@@ -1024,7 +1024,9 @@ static void cellFsAioWrite(ppu_context* ctx)
     size_t n = 0;
     int32_t err = CELL_FS_EBADF;
     if (FILE* f = fd_file(fd)) {
-        if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
+        /* A buf at or past the end of guest memory has nothing to write:
+         * ppu_vm_size - buf would wrap to ~2^64 and fwrite read off the VM. */
+        if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = buf < ppu_vm_size ? ppu_vm_size - buf : 0;
         fs_prefault(buf, size);
         /* Absolute, like the read: hold the stream lock across the seek, the
          * write and the seek back, so neither the fd's position nor another
