@@ -16,6 +16,10 @@
  *   cc -std=gnu17 -I include -o test_savedata_param_sfo libs/system/tests/test_savedata_param_sfo.c
  */
 #include "../cellSaveData.c"
+/* cellSaveDataFixedDelete's question and picture: not linked here */
+stbi_uc* stbi_load(char const* f, int* x, int* y, int* c, int req) { (void)f; (void)x; (void)y; (void)c; (void)req; return NULL; }
+void stbi_image_free(void* p) { (void)p; }
+int ps3_sysdlg_ask(const PS3SysDialog* d, int cancel) { (void)d; return cancel; }
 
 #include <assert.h>
 #include <sys/mman.h>
