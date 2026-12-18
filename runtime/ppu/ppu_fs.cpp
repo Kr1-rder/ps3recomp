@@ -102,6 +102,7 @@ extern "C" const char* ppu_vfs_root = ".";
 #define CELL_FS_EISDIR       (-2147418094)   /* 0x80010012 */
 #define CELL_FS_EIO          (-2147418111)
 #define CELL_FS_ENOSYS       (-2147418109)   /* 0x80010003 */
+#define CELL_FS_EBADF        ((int32_t)0x8001002Au)
 #define CELL_FS_S_IFDIR      0x4000u
 #define CELL_FS_S_IFREG      0x8000u
 #define CELL_FS_O_RDONLY     0
@@ -995,6 +996,61 @@ static void cellFsAioRead(ppu_context* ctx)
                                  (uint64_t)(int64_t)id, (uint64_t)n, 0, 0, 0, 0);
 }
 
+/* cellFsAioWrite(CellFsAio* aio, s32* id, callback): the write twin of
+ * cellFsAioRead -- `size` bytes from guest `buf` to the file at `offset`, the
+ * fd's own position left where it was, and the callback told how many bytes
+ * went out. Completion is synchronous, as for the read (see the ponytail
+ * above). The callback's error is CELL_FS_EBADF for an fd that is not an open
+ * file or was opened read-only, CELL_FS_EIO for any other short write.
+ *
+ * It was unregistered: the submit answered CELL_OK, no id was written, nothing
+ * reached the file and the callback never came, so a title that waits for it
+ * (God of War: Ascension imports it) waited for good. */
+static void cellFsAioWrite(ppu_context* ctx)
+{
+    uint32_t aio    = (uint32_t)ctx->gpr[3];
+    uint32_t id_ptr = (uint32_t)ctx->gpr[4];
+    uint32_t cb_opd = (uint32_t)ctx->gpr[5];
+
+    int      fd     = (int)guest_be32(aio + 0x00);
+    uint64_t offset = guest_be64(aio + 0x08);
+    uint32_t buf    = guest_be32(aio + 0x10);
+    uint64_t size   = guest_be64(aio + 0x18);
+
+    static std::atomic<int32_t> s_next_wid{0x40000001};   /* apart from the read ids */
+    int32_t id = s_next_wid++;
+    if (id_ptr) vm_write32(id_ptr, (uint32_t)id);
+
+    size_t n = 0;
+    int32_t err = CELL_FS_EBADF;
+    if (FILE* f = fd_file(fd)) {
+        if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
+        fs_prefault(buf, size);
+        /* Absolute, like the read: hold the stream lock across the seek, the
+         * write and the seek back, so neither the fd's position nor another
+         * thread's AIO lands in between. The seek back also ends the write, so
+         * the stream may read next without a repositioning of its own. */
+        HOST_LOCKFILE(f);
+        const int64_t pos = (int64_t)HOST_FTELL64(f);
+        int ok = HOST_FSEEK64(f, offset) == 0;
+        if (ok) {
+            n = fwrite(vm_base + buf, 1, (size_t)size, f);
+            ok = fflush(f) == 0 && n == (size_t)size;
+        }
+        err = ok ? CELL_OK : (errno == EBADF ? CELL_FS_EBADF : CELL_FS_EIO);
+        if (!ok) clearerr(f);
+        if (pos >= 0) HOST_FSEEK64(f, pos);
+        HOST_UNLOCKFILE(f);
+    }
+    if (getenv("PS3_FSLOG"))
+        fprintf(stderr, "[fs] aio write id=%d fd=%d off=%llu size=%llu -> %zu (err 0x%08X)\n",
+                id, fd, (unsigned long long)offset, (unsigned long long)size, n, (uint32_t)err);
+
+    ctx->gpr[3] = CELL_OK;
+    if (cb_opd) ps3_invoke_guest(cb_opd, aio, (uint64_t)(int64_t)err,
+                                 (uint64_t)(int64_t)id, (uint64_t)n, 0, 0, 0, 0);
+}
+
 extern "C" void ppu_fs_register(void)
 {
     ps3_hle_register_ctx(ps3_compute_nid("cellFsOpen"),     "cellFsOpen",     cellFsOpen);
@@ -1029,5 +1085,6 @@ extern "C" void ppu_fs_register(void)
     ps3_hle_register_ctx(0xDB869F20u, "cellFsAioInit",   cellFsAioInit);
     ps3_hle_register_ctx(0x9F951810u, "cellFsAioFinish", cellFsAioFinish);
     ps3_hle_register_ctx(0xC1C507E7u, "cellFsAioRead",   cellFsAioRead);
+    ps3_hle_register_ctx(0x4CEF342Eu, "cellFsAioWrite",  cellFsAioWrite);
     ps3_hle_register_ctx(0x7F13FC8Cu, "cellFsAioCancel", cellFsAioCancel);
 }

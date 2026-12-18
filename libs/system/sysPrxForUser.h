@@ -169,6 +169,11 @@ s32   _sys_heap_free(sys_heap_t heap, void* ptr);
 
 s32 sys_prx_exitspawn_with_level(void);
 s32 sys_prx_get_module_id_by_name(const char* name, u64 flags, u32* id);
+s32 sys_prx_load_module(const char* path, u64 flags, void* pOpt);
+s32 sys_prx_load_module_on_memcontainer(const char* path, u32 mem_ct, u64 flags, void* pOpt);
+s32 sys_prx_load_module_by_fd(s32 fd, u64 offset, u64 flags, void* pOpt);
+s32 sys_prx_load_module_on_memcontainer_by_fd(s32 fd, u64 offset, u32 mem_ct, u64 flags, void* pOpt);
+s32 sys_prx_register_library(void* library);
 
 /* ---------------------------------------------------------------------------
  * Random number generation

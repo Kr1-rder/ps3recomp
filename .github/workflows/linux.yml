@@ -194,6 +194,13 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_tus_tss libs/network/tests/test_np_tus_tss.c
           /tmp/test_np_tus_tss
 
+      # sceNpTrophyAbortHandle: argument errors, and RegisterContext with an
+      # aborted handle answering ABORT until the handle is destroyed.
+      - name: Run the trophy abort-handle test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_trophy_abort libs/network/tests/test_trophy_abort.c libs/network/trophy_set.c
+          /tmp/test_trophy_abort
+
       # The net-start dialog ends cancelled offline and connected with
       # PS3_NET_ONLINE=1, its result word big-endian.
       - name: Run the net-start dialog test
@@ -433,6 +440,14 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_savedata_param_sfo libs/system/tests/test_savedata_param_sfo.c
           /tmp/test_savedata_param_sfo
 
+      # sys_prx_load_module and its forms: a positive PRX id for a firmware
+      # module, CELL_ENOENT for a title file that is not there, the argument
+      # errors.
+      - name: Run the PRX load test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_prx_load_module libs/system/tests/test_prx_load_module.c -lpthread
+          /tmp/test_prx_load_module
+
       # Select and Start held for a second ask whether to close the game (sys_dialog.c): asked once a hold, No keeps
       # the game, Yes calls the renderer's quit, system.pad_quit off asks nothing.
       - name: Run the controller quit question test
@@ -535,6 +550,30 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spurs_taskset_bits_atomic
+
+      # cellSpursJoinTask2 / TryJoinTask2 against the runtime's task-exit record:
+      # the argument errors, SRCH, BUSY, a join that waits for the exit and
+      # writes the exit code, the bounded wait, DestroyTaskset2's wait.
+      - name: Run the SPURS Taskset2 join test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -I runtime/spu -I runtime/platform \
+            -o /tmp/test_spurs_join_task2 \
+            runtime/spu/tests/test_spurs_join_task2.c libs/spurs/spurs_taskset.c \
+            runtime/spu/spu_drain.c runtime/spu/spu_lockstep.c \
+            runtime/spu/spu_coherency.c runtime/spu/spu_workload.c \
+            runtime/spu/spurs_policy.c runtime/spu/spurs_job.c \
+            runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
+            runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
+            runtime/platform/win32_compat.c \
+            -lpthread -lm
+          /tmp/test_spurs_join_task2
+
+      # cellSpursLFQueueDetachLv2EventQueue undoes an attach: ports, queues and
+      # the line's detached state, so the queue can be attached again.
+      - name: Run the SPURS LFQueue detach test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -I include -o /tmp/test_lfqueue_detach libs/spurs/tests/test_lfqueue_detach.c
+          /tmp/test_lfqueue_detach
 
       # A thread group starting its threads on their image's LIFTED code. This
       # is the path a real title needs and the one that used to be missing: the

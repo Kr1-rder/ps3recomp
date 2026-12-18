@@ -150,6 +150,18 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
                             const uint32_t ls_pattern[4]);
 void spurs_taskset_set_exit_handler(uint32_t taskset_ea, uint64_t handler_ea);
 
+/* ---- Taskset2 joins (spurs_taskset.c) ------------------------------------- */
+enum {
+    CSTS2_EXIT_CODE = 0x1980,   /* CellSpursTaskset2 task_exit_code[128], 16 bytes each */
+};
+enum { SPURS_JOIN2_JOINED = 1, SPURS_JOIN2_BUSY = 0, SPURS_JOIN2_NO_TASK = -1 };
+int      spurs_taskset2_join_poll(uint32_t taskset_ea, uint32_t task, uint32_t* exit_code);
+int32_t  spurs_taskset2_join(uint32_t taskset_ea, uint32_t task, uint32_t exit_code_ea,
+                             int is_v2, int wait, uint32_t timeout_ms);
+uint32_t spurs_join2_timeout_ms(void);
+int      spurs_taskset_any_enabled(uint32_t taskset_ea);
+int      spurs_taskset_wait_idle(uint32_t taskset_ea, uint32_t timeout_ms);
+
 /* ---- PM logic (spurs_pm.c, phase B3) ------------------------------------- */
 int      spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task);
 void     spurs_pm_mark_running(uint32_t taskset_ea, uint32_t taskId);
