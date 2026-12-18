@@ -1296,9 +1296,12 @@ static u32 s_fifo_calloff = 0;
 /* ---------------------------------------------------------------------------
  * 2D transfer engines (FIFO subchannels != 0).
  *
- * libgcm binds: sub 1/6 = NV0039 (m2mf buffer copy), sub 2 = NV3062 (context
- * surface 2D), sub 3 = NV309E (swizzled surface), sub 4 = NV308A (image from
- * CPU / inline transfer), sub 5 = NV3089 (scaled image).
+ * libgcm binds: sub 1 = NV0039 (m2mf buffer copy), sub 3 = NV3062 (context
+ * surface 2D), sub 4 = NV309E (swizzled surface), sub 5 = NV308A (image from
+ * CPU / inline transfer), sub 6 = NV3089 (scaled image); titles and SDK
+ * versions differ (see gcm_2d_method), so each engine accepts a neighbour.
+ * Subchannel 1 also carries NV4097 in some titles: gcm_subch1_route says
+ * which it is.
  *
  * cellGcmSetFragmentProgramParameter patches a fragment program's inline
  * constants by emitting NV3062 (destination surface) + NV308A (COLOR data
@@ -1336,7 +1339,19 @@ static struct {
                      * this title has NV309E on 4 and NV308A on 5, and a global
                      * flag made 5's NV308A POINT (also 0x0304) be swallowed as
                      * an NV309E offset, breaking every inline transfer. */
+    u32 dma[2];     /* 0x0184 SET_CONTEXT_DMA_IMAGE as last written on
+                     * subchannel 4 / 5: it comes before SET_FORMAT says which
+                     * of the two is NV309E (on NV308A 0x0184 is the colour key
+                     * context, which only the NV309E reading below ignores). */
 } s_nv309e;
+
+/* NV3089 SET_CONTEXT_SURFACE (0x0198) names the destination object: libgcm's
+ * NV3062 2D surface handle (cellGcmSetTransferImage, cellGcmSetTransferScale*)
+ * or its NV309E swizzled surface handle (cellGcmSetTransferScaleSwizzle,
+ * cellGcmSetConvertSwizzleFormat). Any other value, or none, falls back to
+ * telling them apart from the NV309E state as before. */
+#define GCM_CONTEXT_SURFACE2D 0x313371C3u
+#define GCM_CONTEXT_SWIZZLE2D 0x31337A73u
 
 /* Execute one NV3089 blit into the currently-bound NV3062 destination surface.
  * Point-sampled: ds/dx and dt/dy are 20.12 fixed point and are 0x100000 (1.0)
@@ -1441,13 +1456,314 @@ void (*cellGcm_blit_local_observer)(u32 src_off, u32 src_pitch, u32 dst_off, u32
  * reads, first, those of the draws whose textures the copy writes over. */
 void (*cellGcm_copy_write_observer)(u32 dst_ea, u32 bytes) = NULL;
 
+/* ---------------------------------------------------------------------------
+ * NV0039 (NV03_MEMORY_TO_MEMORY_FORMAT): the RSX's buffer copy engine.
+ * cellGcmSetTransferData / cellGcmSetTransferDataOffset and friends move
+ * texture and vertex data between local and main memory with it:
+ *
+ *   0x0180 SET_CONTEXT_DMA_NOTIFIES   0x0184 ..._BUFFER_IN   0x0188 ..._BUFFER_OUT
+ *   0x030C OFFSET_IN   0x0310 OFFSET_OUT   0x0314 PITCH_IN   0x0318 PITCH_OUT
+ *   0x031C LINE_LENGTH_IN   0x0320 LINE_COUNT
+ *   0x0324 FORMAT ((out_increment << 8) | in_increment)
+ *   0x0328 BUFFER_NOTIFY -- the trigger
+ *
+ * Each of LINE_COUNT lines moves LINE_LENGTH_IN bytes from OFFSET_IN +
+ * line * PITCH_IN to OFFSET_OUT + line * PITCH_OUT. The pitches are signed
+ * (a negative one walks the lines upward, a vertical flip), the lines are done
+ * in order, so a LINE_LENGTH longer than the destination pitch leaves each
+ * line's tail under the next line's head, and a line that overlaps itself is
+ * moved as memmove would. FORMAT's increments step the source and the
+ * destination 1, 2 or 4 bytes per byte moved: an increment of 2 or 4 gathers
+ * or scatters single bytes (one channel of a 16- or 32-bit texel). A zero
+ * LINE_LENGTH or LINE_COUNT moves nothing; a zero pitch is taken as packed
+ * (the line's own length), as RPCS3 does. The notify argument is not written
+ * back: nothing here waits on an NV0039 notifier.
+ *
+ * Context DMA 0xFEED0001 is main memory (an IO offset), anything else local
+ * memory, the same reading NV3062/NV3089 get above.
+ * -----------------------------------------------------------------------*/
+static struct {
+    u32 notify_dma, in_dma, out_dma;   /* 0x0180 / 0x0184 / 0x0188 */
+    u32 offset_in, offset_out;         /* 0x030C / 0x0310 */
+    u32 pitch_in, pitch_out;           /* 0x0314 / 0x0318, signed */
+    u32 line_length, line_count;       /* 0x031C / 0x0320 */
+    u32 format;                        /* 0x0324 */
+} s_nv0039;
+
+static inline int gcm_dma_is_local(u32 dma) { return dma != 0xFEED0001u; }
+
+/* Main memory reaches the RSX through the IO table in 1 MB pages, and two
+ * consecutive IO pages need not be consecutive in the effective address
+ * space. A guest pointer to n bytes at a located offset, or NULL when the span
+ * leaves its IO page (a local span is contiguous; gcm_local_span has said
+ * whether it is inside local memory). */
+static u8* gcm_xfer_ptr(int local, u32 off, u32 n)
+{
+    extern u8* vm_base;
+    if (!n) return NULL;
+    if (!local && ((off & 0xFFFFFu) + (u64)n) > 0x100000u) return NULL;
+    const u32 ea = cellGcmResolveLocated(local, off);
+    if (!ea || (u64)ea + n > 0x100000000ull) return NULL;
+    return vm_base + ea;
+}
+
+/* A store of n bytes at guest address ea is about to land: if an SPU holds a
+ * reservation on any line of it, take the lockline lock (returns 1) so the
+ * caller's writes and gcm_coh_end's notifications are one atomic step, as
+ * gcm_row_copy does. */
+static int gcm_coh_begin(u32 ea, u32 n)
+{
+    const u32 l0 = ea & ~127u, l1 = (u32)(((u64)ea + n - 1) & ~127ull);
+    for (u32 a = l0; ; a += 128) {
+        if (spu_coh_is_reserved(a)) { spu_lockline_lock(); return 1; }
+        if (a >= l1) break;
+    }
+    return 0;
+}
+static void gcm_coh_end(int locked, u32 ea, u32 n)
+{
+    if (!locked) return;
+    const u32 l0 = ea & ~127u, l1 = (u32)(((u64)ea + n - 1) & ~127ull);
+    for (u32 a = l0; ; a += 128) {
+        if (spu_coh_is_reserved(a)) spu_coh_notify_write(a);
+        if (a >= l1) break;
+    }
+    spu_lockline_unlock();
+}
+
+/* One line: n bytes, increments 1 (the common case, a memmove). */
+static void nv0039_copy_bytes(int dl, u32 doff, int sl, u32 soff, u32 n)
+{
+    extern u8* vm_base;
+    if (!n || !gcm_local_span(sl, soff, n) || !gcm_local_span(dl, doff, n)) return;
+    u8* d = gcm_xfer_ptr(dl, doff, n);
+    const u8* s = gcm_xfer_ptr(sl, soff, n);
+    if (d && s) { gcm_row_copy((u32)(d - vm_base), (u32)(s - vm_base), n); return; }
+    /* A main-memory side crosses an IO page: gather the bytes first, so an
+     * overlap still reads what was there before the line was written. */
+    u8* tmp = (u8*)malloc(n);
+    if (!tmp) return;
+    for (u32 i = 0; i < n; ) {
+        u32 run = n - i;
+        if (!sl) { const u32 left = 0x100000u - ((soff + i) & 0xFFFFFu); if (run > left) run = left; }
+        const u8* sp = gcm_xfer_ptr(sl, soff + i, run);
+        if (!sp) { free(tmp); return; }
+        memcpy(tmp + i, sp, run);
+        i += run;
+    }
+    for (u32 i = 0; i < n; ) {
+        u32 run = n - i;
+        if (!dl) { const u32 left = 0x100000u - ((doff + i) & 0xFFFFFu); if (run > left) run = left; }
+        u8* dp = gcm_xfer_ptr(dl, doff + i, run);
+        if (!dp) break;
+        const u32 dea = (u32)(dp - vm_base);
+        const int locked = gcm_coh_begin(dea, run);
+        memcpy(dp, tmp + i, run);
+        gcm_coh_end(locked, dea, run);
+        i += run;
+    }
+    free(tmp);
+}
+
+/* One line with a byte increment of `ii` on the source and `oi` on the
+ * destination: n single bytes, gathered/scattered. Byte by byte in order,
+ * which is also what an overlap with itself sees. */
+static void nv0039_copy_strided(int dl, u32 doff, u32 oi, int sl, u32 soff, u32 ii, u32 n)
+{
+    extern u8* vm_base;
+    const u64 sspan = (u64)(n - 1) * ii + 1u, dspan = (u64)(n - 1) * oi + 1u;
+    if (sspan > 0xFFFFFFFFull || dspan > 0xFFFFFFFFull) return;
+    if (!gcm_local_span(sl, soff, sspan) || !gcm_local_span(dl, doff, dspan)) return;
+    u8* d = gcm_xfer_ptr(dl, doff, (u32)dspan);
+    const u8* s = gcm_xfer_ptr(sl, soff, (u32)sspan);
+    if (d && s) {
+        const u32 dea = (u32)(d - vm_base);
+        const int locked = gcm_coh_begin(dea, (u32)dspan);
+        for (u32 i = 0; i < n; i++) d[(u64)i * oi] = s[(u64)i * ii];
+        gcm_coh_end(locked, dea, (u32)dspan);
+        return;
+    }
+    for (u32 i = 0; i < n; i++) {                      /* an IO page boundary inside: per byte */
+        const u8* sp = gcm_xfer_ptr(sl, soff + i * ii, 1);
+        u8* dp = gcm_xfer_ptr(dl, doff + i * oi, 1);
+        if (sp && dp) vm_write8((u32)(dp - vm_base), *sp);
+    }
+}
+
+static void nv0039_buffer_notify(u32 notify)
+{
+    (void)notify;
+    const u32 len = s_nv0039.line_length, count = s_nv0039.line_count;
+    u32 ii = s_nv0039.format & 0xFFu, oi = (s_nv0039.format >> 8) & 0xFFu;
+    if (!ii) ii = 1;
+    if (!oi) oi = 1;
+    { static int _n = 0; static int cap = -1;
+      if (cap < 0) { const char* e = getenv("NV0039_DBG"); cap = e ? atoi(e) : 0; }
+      if (cap && _n < cap) { _n++;
+        printf("[NV0039] %u x %u bytes  in=0x%08X(%s, pitch %d, inc %u) -> out=0x%08X(%s, pitch %d, inc %u)%c",
+               count, len, s_nv0039.offset_in, gcm_dma_is_local(s_nv0039.in_dma) ? "LOCAL" : "MAIN",
+               (int)s_nv0039.pitch_in, ii, s_nv0039.offset_out,
+               gcm_dma_is_local(s_nv0039.out_dma) ? "LOCAL" : "MAIN", (int)s_nv0039.pitch_out, oi, 10); } }
+    if (!len || !count) return;
+    const int sl = gcm_dma_is_local(s_nv0039.in_dma), dl = gcm_dma_is_local(s_nv0039.out_dma);
+    const u64 sline = (u64)(len - 1) * ii + 1u, dline = (u64)(len - 1) * oi + 1u;
+    const u32 pin  = s_nv0039.pitch_in  ? s_nv0039.pitch_in  : (u32)sline;
+    const u32 pout = s_nv0039.pitch_out ? s_nv0039.pitch_out : (u32)dline;
+    const u32 in0 = s_nv0039.offset_in, out0 = s_nv0039.offset_out;
+    const int plain = ii == 1u && oi == 1u;
+
+    /* The destination's extent, first line to last, for the renderers. */
+    const s64 dlast = (s64)(s32)pout * (s64)(count - 1);
+    const s64 dlo = dlast < 0 ? dlast : 0, dhi = (dlast > 0 ? dlast : 0) + (s64)dline;
+    const u64 dbytes = (u64)(dhi - dlo);
+    if (cellGcm_copy_write_observer && dbytes <= 0xFFFFFFFFull) {
+        const u32 ea = cellGcmResolveLocated(dl, out0 + (u32)dlo);
+        if (ea && (u64)ea + dbytes <= 0x100000000ull) cellGcm_copy_write_observer(ea, (u32)dbytes);
+    }
+    /* A source the draw engine rendered exists on the GPU: have it written
+     * back first. Whole 32-bit pixels only, and rows that step forward. */
+    const int engine_rows = plain && (len & 3u) == 0 && (s32)pin > 0 && (s32)pout > 0;
+    if (engine_rows && rsx_draw_engine_enabled())
+        rsx_draw_engine_guest_read(sl ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN, in0, pin, len / 4u, count);
+
+    if (plain && pin == len && pout == len && (u64)len * count <= 0xFFFFFFFFull) {
+        /* Packed on both sides: one block, moved as memmove moves it. */
+        nv0039_copy_bytes(dl, out0, sl, in0, len * count);
+    } else {
+        for (u32 line = 0; line < count; line++) {
+            const u32 so = in0 + line * pin, dof = out0 + line * pout;   /* signed pitch: wraps mod 2^32 */
+            if (plain) nv0039_copy_bytes(dl, dof, sl, so, len);
+            else       nv0039_copy_strided(dl, dof, oi, sl, so, ii, len);
+        }
+    }
+    /* ...and what was written into a surface the engine holds goes back to it. */
+    if (engine_rows && rsx_draw_engine_enabled())
+        rsx_draw_engine_guest_wrote(dl ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN, out0, pout, len / 4u, count);
+}
+
+/* Whether this NV3089 blit writes the NV309E swizzled surface rather than the
+ * NV3062 linear one. SET_CONTEXT_SURFACE says so when it carries one of
+ * libgcm's two handles; otherwise the old reading: an A8R8G8B8 blit after an
+ * NV309E SET_FORMAT whose output is exactly the swizzled surface's size.
+ * NV309E_BLIT=0 sends every blit to the linear surface. */
+static int nv3089_dst_swizzled(u32 out_w, u32 out_h)
+{
+    static int en = -1;
+    if (en < 0) { const char* e = getenv("NV309E_BLIT"); en = e ? atoi(e) : 1; }
+    if (!en) return 0;
+    if (s_nv3089.dst_surf == GCM_CONTEXT_SWIZZLE2D) return 1;
+    if (s_nv3089.dst_surf == GCM_CONTEXT_SURFACE2D) return 0;
+    const u32 l2w = (s_nv309e.fmt >> 16) & 0xFF, l2h = (s_nv309e.fmt >> 24) & 0xFF;
+    return (s_nv3089.fmt & 0xFF) == 3u && s_nv309e.active && s_nv309e.offset &&
+           l2w < 16u && l2h < 16u && (1u << l2w) == out_w && (1u << l2h) == out_h;
+}
+
+/* Bytes per pixel of an NV3089 source (CELL_GCM_TRANSFER_SCALE_FORMAT_*), 0
+ * for the YUV and 1-5-5-5 formats nothing here converts. */
+static u32 nv3089_src_bpp(u32 f)
+{
+    switch (f) {
+    case 3: case 4: case 0xC: case 0xD: return 4u;   /* A8R8G8B8 X8R8G8B8 A8B8G8R8 X8B8G8R8 */
+    case 7: return 2u;                               /* R5G6B5 */
+    case 8: return 1u;                               /* Y8 */
+    }
+    return 0u;
+}
+
+/* Bytes per pixel of an NV309E / NV3062 surface format
+ * (CELL_GCM_TRANSFER_SURFACE_FORMAT_*), 0 when unknown. */
+static u32 gcm_surface2d_bpp(u32 f)
+{
+    switch (f) {
+    case 1: return 1u;                               /* Y8 */
+    case 2: case 3: case 4: case 5: return 2u;       /* X1R5G5B5 (x2), R5G6B5, Y16 */
+    case 6: case 7: case 0xA: case 0xB: return 4u;   /* X8R8G8B8 (x2), A8R8G8B8, Y32 */
+    }
+    return 0u;
+}
+
+/* NV3089 into an NV309E swizzled surface: SET_FORMAT gives the surface's
+ * colour format and its log2 width/height, SET_OFFSET (with
+ * SET_CONTEXT_DMA_IMAGE's location) where it starts. Output pixel (x, y) of
+ * the blit -- IMAGE_OUT_POINT plus its place in IMAGE_OUT_SIZE, clipped to
+ * CLIP_POINT/SIZE and to the surface -- lands at the surface's Morton offset
+ * of (x, y). Point sampled like the linear path; no format conversion, the
+ * bytes of each pixel move verbatim. */
+static void nv3089_blit_swizzled(u32 out_w, u32 out_h, u32 out_x, u32 out_y, u32 in_pitch)
+{
+    extern u8* vm_base;
+    const u32 f = s_nv3089.fmt & 0xFF;
+    const u32 l2w = (s_nv309e.fmt >> 16) & 0xFF, l2h = (s_nv309e.fmt >> 24) & 0xFF;
+    const u32 sbpp = nv3089_src_bpp(f);
+    u32 dbpp = gcm_surface2d_bpp(s_nv309e.fmt & 0xFFFF);
+    if (!dbpp) dbpp = sbpp;
+    if (!sbpp || sbpp != dbpp || l2w > 12u || l2h > 12u) {
+        static int _w = 0;
+        if (PS3_LOG_FIRST(_w, 4))
+            printf("[NV309E] swizzled blit skipped: source format 0x%X, surface format 0x%X, log2 %ux%u%c",
+                   f, s_nv309e.fmt & 0xFFFF, l2w, l2h, 10);
+        return;
+    }
+    const u32 sw_w = 1u << l2w, sw_h = 1u << l2h;
+    const u32 ddma = (s_nv309e.subch == 4 || s_nv309e.subch == 5) ? s_nv309e.dma[s_nv309e.subch - 4] : 0u;
+    const int dl = gcm_dma_is_local(ddma), sl = gcm_dma_is_local(s_nv3089.src_dma);
+    /* The clip and the surface, in destination pixels; a zero clip size is unclipped. */
+    u64 x0 = out_x, y0 = out_y, x1 = (u64)out_x + out_w, y1 = (u64)out_y + out_h;
+    { const u32 cx0 = s_nv3089.clip_pt & 0xFFFF, cy0 = s_nv3089.clip_pt >> 16;
+      const u64 cx1 = (s_nv3089.clip_sz & 0xFFFF) ? (u64)cx0 + (s_nv3089.clip_sz & 0xFFFF) : ~0ull;
+      const u64 cy1 = (s_nv3089.clip_sz >> 16)    ? (u64)cy0 + (s_nv3089.clip_sz >> 16)    : ~0ull;
+      if (x0 < cx0) x0 = cx0;
+      if (y0 < cy0) y0 = cy0;
+      if (x1 > cx1) x1 = cx1;
+      if (y1 > cy1) y1 = cy1;
+      if (x1 > sw_w) x1 = sw_w;
+      if (y1 > sw_h) y1 = sw_h; }
+    if (x0 >= x1 || y0 >= y1) return;
+    const u32 span = sw_w * sw_h * dbpp;
+    if (!gcm_local_span(dl, s_nv309e.offset, span)) return;
+    u8* dbase = gcm_xfer_ptr(dl, s_nv309e.offset, span);   /* NULL: a main surface across IO pages */
+    if (cellGcm_copy_write_observer) {
+        const u32 ea = cellGcmResolveLocated(dl, s_nv309e.offset);
+        if (ea && (u64)ea + span <= 0x100000000ull) cellGcm_copy_write_observer(ea, span);
+    }
+    if (sbpp == 4u) nv3089_engine_read(in_pitch, out_w, out_h);
+    const u32 u0 = s_nv3089.in_uv & 0xFFFF, v0 = s_nv3089.in_uv >> 16;   /* 12.4 */
+    for (u32 dy = (u32)y0; dy < (u32)y1; dy++) {
+        const u32 sy = (u32)((nv3089_origin(v0) + (u64)(dy - out_y) * s_nv3089.dt_dy) >> 20);
+        const u32 sx_first = (u32)((nv3089_origin(u0) + (x0 - out_x) * (u64)s_nv3089.ds_dx) >> 20);
+        const u32 sx_last  = (u32)((nv3089_origin(u0) + (x1 - 1 - out_x) * (u64)s_nv3089.ds_dx) >> 20);
+        const u64 so = (u64)sy * in_pitch + (u64)sx_first * sbpp;
+        const u64 sn = (u64)(sx_last - sx_first + 1u) * sbpp;
+        if (sx_last < sx_first || so > 0xFFFFFFFFull ||
+            !gcm_local_span(sl, (u64)s_nv3089.in_off + so, sn))
+            continue;
+        const u8* srow = gcm_xfer_ptr(sl, s_nv3089.in_off + (u32)so, (u32)sn);
+        for (u32 dx = (u32)x0; dx < (u32)x1; dx++) {
+            const u32 sx = (u32)((nv3089_origin(u0) + (u64)(dx - out_x) * s_nv3089.ds_dx) >> 20);
+            const u32 doff = nv309e_swz(dx, dy, l2w, l2h) * dbpp;
+            const u8* sp = srow ? srow + (sx - sx_first) * sbpp
+                                : gcm_xfer_ptr(sl, s_nv3089.in_off + sy * in_pitch + sx * sbpp, sbpp);
+            u8* dp = dbase ? dbase + doff : gcm_xfer_ptr(dl, s_nv309e.offset + doff, dbpp);
+            if (sp && dp) memcpy(dp, sp, sbpp);
+        }
+    }
+    (void)vm_base;
+    { static int _n = 0; static int cap = -1;
+      if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
+      if (cap && _n < cap) { _n++;
+        printf("[NV3089] swizzled %ux%u at %u,%u fmt=0x%X src=0x%08X -> NV309E %ux%u dst=0x%08X%c",
+               out_w, out_h, out_x, out_y, f, cellGcmResolveLocated(sl, s_nv3089.in_off),
+               sw_w, sw_h, cellGcmResolveLocated(dl, s_nv309e.offset), 10); } }
+}
+
 static void nv3089_blit(void)
 {
     u32 out_w = s_nv3089.out_sz & 0xFFFF, out_h = s_nv3089.out_sz >> 16;
     u32 out_x = s_nv3089.out_pt & 0xFFFF, out_y = s_nv3089.out_pt >> 16;
     u32 in_pitch = s_nv3089.in_fmt & 0xFFFF;
     u32 dst_pitch = s_gcm2d.pitch >> 16;
-    if (!out_w || !out_h || !in_pitch || !dst_pitch) return;
+    const int swz = nv3089_dst_swizzled(out_w, out_h);   /* NV309E, not NV3062, is the destination */
+    if (!out_w || !out_h || !in_pitch || (!dst_pitch && !swz)) return;
     /* NV3089_GATE=<file>: log every blit's geometry while <file> exists, so a
      * capture covers the scene of interest instead of the first N since boot. */
     { static const char* gate = (const char*)-1; static unsigned poll; static int open_gate;
@@ -1474,12 +1790,12 @@ static void nv3089_blit(void)
                      s_nv3089.ds_dx, s_nv3089.dt_dy,
                      cellGcmResolveLocated(_sl, s_nv3089.in_off), in_pitch,
                      cellGcmResolveLocated(_dl, s_gcm2d.dst_offset), dst_pitch,
-                     s_nv309e.active, 10);
+                     swz, 10);
           }
       } }
     /* A copy out of a surface the live renderer drew exists only on the GPU;
      * mirror 1:1 blits there too (the guest-memory copy below still runs). */
-    if (s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
+    if (!swz && s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
         rsx_live_draw_enabled()) {
         const u32 u0 = (s_nv3089.in_uv & 0xFFFF) >> 4, v0 = (s_nv3089.in_uv >> 16) >> 4;
         const int sl = (s_nv3089.src_dma != 0xFEED0001u);
@@ -1488,7 +1804,7 @@ static void nv3089_blit(void)
                            dl ? 0u : 1u, s_gcm2d.dst_offset + (s_nv3089.out_pt >> 16) * dst_pitch
                                          + (s_nv3089.out_pt & 0xFFFF) * 4u, dst_pitch,
                            out_w, out_h);
-    } else if (rsx_live_draw_enabled()) {
+    } else if (!swz && rsx_live_draw_enabled()) {
         /* Scaled: a resolve. Copy it on the GPU into the display buffer; fall
          * back to presenting the source when that cannot be done. */
         const u32 sl = s_nv3089.src_dma != 0xFEED0001u ? 0u : 1u;
@@ -1500,7 +1816,7 @@ static void nv3089_blit(void)
         if (!rok && s_nv3089.in_uv <= 0x00100010u && !s_nv3089.out_pt)
             rsx_live_draw_note_resolve(sl, s_nv3089.in_off, dl, s_gcm2d.dst_offset);
     }
-    if (cellGcm_blit_observer && !rsx_live_draw_enabled() && !s_nv309e.active &&
+    if (cellGcm_blit_observer && !rsx_live_draw_enabled() && !swz &&
         s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
         ((s_nv3089.fmt & 0xFF) == 3u || (s_nv3089.fmt & 0xFF) == 4u) &&
         s_nv3089.src_dma != 0xFEED0001u) {
@@ -1520,7 +1836,7 @@ static void nv3089_blit(void)
             break;
         }
     }
-    if (cellGcm_blit_local_observer && !rsx_live_draw_enabled() && !s_nv309e.active &&
+    if (cellGcm_blit_local_observer && !rsx_live_draw_enabled() && !swz &&
         s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
         ((s_nv3089.fmt & 0xFF) == 3u || (s_nv3089.fmt & 0xFF) == 4u) &&
         s_nv3089.src_dma != 0xFEED0001u && s_gcm2d.dst_dma != 0xFEED0001u) {
@@ -1539,53 +1855,13 @@ static void nv3089_blit(void)
      * (flat-blue coverage 17k -> 537k pixels), so its pixel layout differs.
      * Decode it properly before enabling; do not just add it to this list. */
     /* NV309E swizzled destination. Colour format 0x3 is A8R8G8B8 in the
-     * scaled-image enum; this title uses it to build a mip/blur pyramid into a
-     * swizzled texture (1024x512 -> 1024x256 -> ... all through NV309E).
+     * scaled-image enum; Rubber Ducky uses it to build a mip/blur pyramid into
+     * a swizzled texture (1024x512 -> 1024x256 -> ... all through NV309E).
      * Writing it LINEARLY into the NV3062 destination is what flooded the scene
-     * blue -- wrong destination and wrong layout. */
-    { u32 l2w = (s_nv309e.fmt >> 16) & 0xFF, l2h = (s_nv309e.fmt >> 24) & 0xFF;
-      static int en = -1;
-      /* On by default: this is the mip/blur pyramid. Without it textures have
-       * no mip levels, which shows up as aliased blocky tiles and a noise patch
-       * where a minified surface should be, and the shell that samples the
-       * pyramid draws untextured. NV309E_BLIT=0 disables. */
-      if (en < 0) { const char* e = getenv("NV309E_BLIT"); en = e ? atoi(e) : 1; }
-      if (en && f == 3 && s_nv309e.active && s_nv309e.offset &&
-          (1u << l2w) == out_w && (1u << l2h) == out_h) {
-        int sl = (s_nv3089.src_dma != 0xFEED0001u);
-        u32 src2 = cellGcmResolveLocated(sl, s_nv3089.in_off);
-        u32 dst2 = cellGcmResolveLocated(1, s_nv309e.offset);
-        u32 u0b = s_nv3089.in_uv & 0xFFFF, v0b = s_nv3089.in_uv >> 16;
-        /* the last texel read, and the whole swizzled surface */
-        const u64 ylast = (nv3089_origin(v0b) + (u64)(out_h - 1) * s_nv3089.dt_dy) >> 20;
-        const u64 xlast = (nv3089_origin(u0b) + (u64)(out_w - 1) * s_nv3089.ds_dx) >> 20;
-        if (!gcm_local_span(sl, (u64)s_nv3089.in_off + ylast * in_pitch + xlast * 4u, 4) ||
-            !gcm_local_span(1, s_nv309e.offset, (u64)out_w * out_h * 4u))
-            return;
-        if (cellGcm_copy_write_observer) cellGcm_copy_write_observer(dst2, out_w * out_h * 4u);
-        nv3089_engine_read(in_pitch, out_w, out_h);
-        /* Copy words verbatim through raw pointers rather than vm_read32/
-         * vm_write32: this moves ~500k pixels per blit and several blits run per
-         * frame, and the two byte swaps would cancel anyway. */
-        { extern u8* vm_base;
-          const u8* sbase = vm_base + src2;
-          u8* dbase = vm_base + dst2;
-          for (u32 y = 0; y < out_h; y++) {
-              u64 sv = nv3089_origin(v0b) + (u64)y * s_nv3089.dt_dy;
-              const u8* srow = sbase + (u32)(sv >> 20) * in_pitch;
-              for (u32 x = 0; x < out_w; x++) {
-                  u64 su = nv3089_origin(u0b) + (u64)x * s_nv3089.ds_dx;
-                  memcpy(dbase + (u64)nv309e_swz(x, y, l2w, l2h) * 4,
-                         srow + (u32)(su >> 20) * 4, 4);
-              }
-          } }
-        { static int _n = 0; static int cap = -1;
-          if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
-          if (cap && _n < cap) { _n++;
-            printf("[NV3089] swizzled %ux%u fmt=0x%X src=0x%08X -> NV309E dst=0x%08X%c",
-                   out_w, out_h, f, src2, dst2, 10); } }
-        return;
-      } }
+     * blue -- wrong destination and wrong layout. Without it textures have no
+     * mip levels: aliased blocky tiles, a noise patch where a minified surface
+     * should be, and the shell that samples the pyramid draws untextured. */
+    if (swz) { nv3089_blit_swizzled(out_w, out_h, out_x, out_y, in_pitch); return; }
     /* 0x3 is A8R8G8B8 in the scaled-image format enum. This title uses it for
      * two different things: the swizzled mip/blur pyramid handled above, and
      * (with a LINEAR NV3062 destination) copies of the rendered scene surface
@@ -1704,6 +1980,58 @@ static void nv3089_blit(void)
                out_w, out_h, f, src, in_pitch, dst, dst_pitch, out_x, out_y); } }
 }
 
+/* SET_OBJECT (method 0x0000) handles as last bound to each subchannel. The
+ * HLE cellGcmInit binds nothing through the FIFO, so for most titles none is
+ * seen and the routing keeps its defaults; a title that binds its own objects
+ * says what each subchannel drives. */
+static u32 s_subch_obj[8];
+static u8  s_subch_obj_seen[8];
+
+static void gcm_note_set_object(u32 subch, u32 handle)
+{
+    if (subch >= 8) return;
+    s_subch_obj[subch] = handle;
+    s_subch_obj_seen[subch] = 1;
+}
+
+/* Subchannel 1: NV0039 in libgcm's own binding, NV4097 in titles that rebind
+ * it (Twisted Metal, Yakuza Dead Souls' SPU-built lists). Both bound and to
+ * different objects than subchannel 0: NV0039. Both bound to the same one:
+ * NV4097. Otherwise unknown, and treated as NV4097 except for the shape
+ * cellGcmSetTransferData gives an NV0039 copy (gcm_nv0039_burst). */
+static int gcm_subch1_is_m2mf(void)
+{
+    return s_subch_obj_seen[0] && s_subch_obj_seen[1] && s_subch_obj[0] != s_subch_obj[1];
+}
+static int gcm_subch1_is_3d(void)
+{
+    return s_subch_obj_seen[0] && s_subch_obj_seen[1] && s_subch_obj[0] == s_subch_obj[1];
+}
+
+/* cellGcmSetTransferData emits each copy as one incrementing run of exactly
+ * eight words from NV0039 OFFSET_IN (0x030C) to BUFFER_NOTIFY (0x0328). As
+ * NV4097 state those would be ALPHA_REF through STENCIL_TEST_ENABLE in a
+ * single run, which libgcm's 3D setters never emit together. On a subchannel 1
+ * not known to be NV4097, such a run is taken as an NV0039 copy.
+ * GCM_NV0039_SNIFF=0 turns that off (GCM_SUBCH1_2D=1 still routes every
+ * subchannel-1 method to the 2D engines). */
+static int gcm_nv0039_burst(u32 subch, u32 type, u32 method, u32 count)
+{
+    static int en = -1;
+    if (subch != 1 || type != 0 || method != 0x030Cu || count != 8u) return 0;
+    if (en < 0) { const char* e = getenv("GCM_NV0039_SNIFF"); en = e ? atoi(e) : 1; }
+    return en && !gcm_subch1_is_3d();
+}
+
+/* While subchannel 1 is routed as NV4097, its 0x0180..0x0188 words are
+ * NV0039's context DMAs if it is in fact NV0039: kept for a later burst. */
+static void gcm_nv0039_shadow(u32 method, u32 data)
+{
+    if (method == 0x0180u) s_nv0039.notify_dma = data;
+    else if (method == 0x0184u) s_nv0039.in_dma = data;
+    else if (method == 0x0188u) s_nv0039.out_dma = data;
+}
+
 static void gcm_2d_method(u32 subch, u32 method, u32 data)
 {
     /* GCM2D_TRACE=1: histogram of (subchannel, method) actually seen. The
@@ -1734,6 +2062,23 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
      * not tracked): demosaic's SDK emits dest-surface on sub 3 and image-from-
      * CPU on sub 5 (cellGcmSetInlineTransfer: 0x4630C / 0xCA304 / 0xA400
      * headers); other versions use the classic 2 / 4. Accept both. */
+    if (method == 0x0000) return;           /* SET_OBJECT: the walker notes it */
+    if (subch == 1) {                       /* NV0039 memory to memory */
+        switch (method) {
+        case 0x0180: s_nv0039.notify_dma  = data; return;
+        case 0x0184: s_nv0039.in_dma      = data; return;
+        case 0x0188: s_nv0039.out_dma     = data; return;
+        case 0x030C: s_nv0039.offset_in   = data; return;
+        case 0x0310: s_nv0039.offset_out  = data; return;
+        case 0x0314: s_nv0039.pitch_in    = data; return;
+        case 0x0318: s_nv0039.pitch_out   = data; return;
+        case 0x031C: s_nv0039.line_length = data; return;
+        case 0x0320: s_nv0039.line_count  = data; return;
+        case 0x0324: s_nv0039.format      = data; return;
+        case 0x0328: nv0039_buffer_notify(data); return;
+        }
+        /* anything else: logged below */
+    } else
     if (subch == 2 || subch == 3) {         /* NV3062 context surface 2D */
         switch (method) {
         case 0x0184: case 0x0188: s_gcm2d.dst_dma = data; return;
@@ -1755,6 +2100,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
             return; }
         if (method == 0x0304 && s_nv309e.active && s_nv309e.subch == (int)subch) {
             s_nv309e.offset = data; return; }
+        if (method == 0x0184) { s_nv309e.dma[subch - 4] = data; return; }
         switch (method) {
         case 0x0304: s_gcm2d.point    = data; return;
         case 0x0308: s_gcm2d.size_out = data; return;
@@ -1809,7 +2155,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
         }
         return;
     }
-    /* NV0039 / NV309E: not implemented yet -- log first sightings. */
+    /* Methods none of the engines above models -- log first sightings. */
     /* GCM2D_DBG=<N> raises the cap and adds the data word: the fixed 8 showed
      * only that SOMETHING was unhandled, not enough to implement it. */
     static int warned = 0, wcap = -1;
@@ -3250,8 +3596,32 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
-            static int s1_2d = -1;
-            if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e ? atoi(e) : 0; }
+            static int s1_2d_env = -1;
+            if (s1_2d_env < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d_env = e ? atoi(e) : 0; }
+            /* SET_OBJECT: remember what each subchannel is bound to (the
+             * word still goes on to the engine as before). */
+            if (method == 0 && count) {
+                const u32 oea = gcm_io2ea(s_fifo_getoff + 4);
+                if (oea) gcm_note_set_object(subch, vm_read32(oea));
+            }
+            const int s1_2d = s1_2d_env || gcm_subch1_is_m2mf();
+            if (subch == 1 && !s1_2d) {
+                /* An NV0039 copy on a subchannel 1 not known to be NV4097. */
+                if (gcm_nv0039_burst(subch, type, method, count)) {
+                    for (u32 i = 0; i < count; i++) {
+                        const u32 bea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
+                        if (!bea) break;
+                        gcm_2d_method(1, method + i * 4, vm_read32(bea));
+                    }
+                    s_fifo_getoff += 4 + count * 4;
+                    continue;
+                }
+                if (method <= 0x0188u && method + (type == 0 ? count * 4u : 4u) > 0x0180u)
+                    for (u32 i = 0; i < count; i++) {
+                        const u32 bea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
+                        if (bea) gcm_nv0039_shadow(type == 0 ? method + i * 4 : method, vm_read32(bea));
+                    }
+            }
             /* A run of 3D methods inside one 1 MB IO page, with no per-word
              * diagnostic on: its words are contiguous in guest memory, so the
              * offset is translated once and the per-word checks below, none of
@@ -3337,7 +3707,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * lists bind NV4097 elsewhere -- his rsx_live_draw.c masks the
                  * subchannel out of the method for exactly this reason.
                  *
-                 * gcm_2d_method only ever handles subchannels 2..7 (NV3062,
+                 * gcm_2d_method used to handle only subchannels 2..7 (NV3062,
                  * NV308A/NV309E, NV3089), so anything arriving on 1 was being
                  * dropped on the floor -- for this title that included
                  * SET_SHADER_PROGRAM, leaving one stale fragment program bound

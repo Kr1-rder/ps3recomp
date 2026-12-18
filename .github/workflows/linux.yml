@@ -390,6 +390,15 @@ jobs:
           /tmp/test_rsx_texture_offset
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_command_texture_offset libs/video/tests/test_rsx_command_texture_offset.c libs/video/rsx_commands.c libs/video/tests/rsx_inline_stub.c
           /tmp/test_rsx_command_texture_offset
+          # The 2D transfer engines, cellGcmSys.c compiled in: NV0039 buffer
+          # copies (pitches, overlaps, increments, main memory across IO
+          # pages, the subchannel-1 routing) and NV3089 blits into an NV309E
+          # swizzled surface; and the NV3089 source origin with the engine's
+          # write-back. --gc-sections drops the walker's unused dependencies.
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -ffunction-sections -fdata-sections -I include -I libs/video -o /tmp/test_rsx_2d_transfer libs/video/tests/test_rsx_2d_transfer.c libs/video/rsx_texture_layout.c -Wl,--gc-sections -pthread -lm
+          /tmp/test_rsx_2d_transfer
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -ffunction-sections -fdata-sections -I include -I libs/video -o /tmp/test_nv3089_engine_read libs/video/tests/test_nv3089_engine_read.c -Wl,--gc-sections -pthread -lm
+          /tmp/test_nv3089_engine_read
 
       # The Win32 shim every POSIX host runs the runtime through: interlocked
       # widths and return conventions, SRW/CS/condition variables, events,
