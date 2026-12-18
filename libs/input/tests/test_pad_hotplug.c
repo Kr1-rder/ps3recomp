@@ -14,6 +14,11 @@
  * keeps seeing the switched-off controller.
  */
 #include "../cellPad.c"
+/* not linked into this fixture */
+int ps3_sysdlg_active(void) { return 0; }
+void ps3_sysdlg_pad(uint32_t b, int lx) { (void)b; (void)lx; }
+void ps3_sysdlg_watch(uint32_t b) { (void)b; }
+void (*g_ps3_mark_hook)(const char* kind, const char* text) = 0;
 #include <assert.h>
 #include <unistd.h>
 #include <sys/mman.h>
