@@ -105,6 +105,16 @@ jobs:
             -o /tmp/test_spu_helpers runtime/spu/tests/test_spu_helpers.c -lm
           /tmp/test_spu_helpers
 
+      # The SPU interpreter executing hand-computed SPU ISA vectors, built with this
+      # matrix entry's compiler (tools/test_spu_interp_isa.py, run above, adds the
+      # full-ISA interpreter-vs-lifter comparison with the default compiler).
+      - name: Run the SPU interpreter ISA vectors
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} \
+            -std=gnu17 -O2 -UNDEBUG -I include -I runtime/spu \
+            -o /tmp/test_spu_interp_isa runtime/spu/tests/test_spu_interp_isa.c -lm
+          /tmp/test_spu_interp_isa
+
       # The AVX2 single-precision fast path must match the exact scalar path bit for bit.
       - name: Run the SPU float fast-path test (AVX2)
         run: |

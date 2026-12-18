@@ -574,6 +574,16 @@ if(PS3RECOMP_BUILD_TESTS)
         add_test(NAME spu_float_exact COMMAND test_spu_float_exact)
         set_tests_properties(spu_float_exact PROPERTIES TIMEOUT 300)
 
+        # The SPU interpreter against hand-computed SPU ISA vectors (every format; double
+        # precision, conversions, channels, branches, stop/halt). tools/test_spu_interp_isa.py
+        # adds the full-ISA interpreter-vs-lifter comparison on top of this binary.
+        add_executable(test_spu_interp_isa
+            runtime/spu/tests/test_spu_interp_isa.c)
+        target_include_directories(test_spu_interp_isa PRIVATE include runtime/spu)
+        target_compile_options(test_spu_interp_isa PRIVATE -UNDEBUG)
+        target_link_libraries(test_spu_interp_isa PRIVATE m)
+        add_test(NAME spu_interp_isa COMMAND test_spu_interp_isa)
+
         add_executable(test_spu_lockline_wait
             runtime/spu/tests/test_spu_lockline_wait.c)
         target_include_directories(test_spu_lockline_wait PRIVATE include)

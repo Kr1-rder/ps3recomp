@@ -151,9 +151,9 @@ static int spu_step(spu_context* ctx) {
     /* immediates / loads */
     case SPU_il:  DST = spu_il(I); break;
     case SPU_ilh: DST = spu_ilh((uint16_t)I); break;
-    case SPU_ilhu: DST = spu_splat_u32((uint32_t)I << 16); break;
-    case SPU_ila:  DST = spu_splat_u32((uint32_t)I & 0x3FFFF); break;
-    case SPU_iohl: DST = spu_ori(DST, (int32_t)((uint32_t)I & 0xFFFF)); break;
+    case SPU_ilhu: DST = spu_ilhu((uint16_t)I); break;          /* the helpers the lifter emits */
+    case SPU_ila:  DST = spu_ila((uint32_t)I); break;
+    case SPU_iohl: DST = spu_iohl(DST, (uint16_t)I); break;
     case SPU_fsmbi: DST = spu_fsmbi(I); break;
     case SPU_lqd: case SPU_lqx: case SPU_lqa: case SPU_lqr: {
         uint32_t a = (d.op==SPU_lqd) ? PREF(A)+ (uint32_t)I
@@ -315,9 +315,14 @@ static int spu_step(spu_context* ctx) {
     case SPU_rdch: DST = spu_rdch(ctx, d.ch); break;
     case SPU_rchcnt: DST = spu_pref_u32(spu_rchcnt(ctx, d.ch)); break;   /* count in the preferred word, rest zero (as the lifter) */
     /* hints / no-ops */
-    case SPU_nop: case SPU_lnop: case SPU_sync: case SPU_dsync:
+    case SPU_nop: case SPU_lnop:
     case SPU_hbr: case SPU_hbra: case SPU_hbrr: case SPU_mtspr:
-    case SPU_fscrwr: break;
+    case SPU_fscrwr: break;   /* FPSCR is not modelled (spu_helpers.h, double precision) */
+    /* sync / dsync (and sync with the C bit) order earlier local-store and channel accesses
+     * before later ones and publish local store to other observers: the same fence the lifter
+     * emits, so code that runs interpreted (an overlay, a self-modified trampoline) keeps the
+     * ordering a PPU-side reader relies on. */
+    case SPU_sync: case SPU_dsync: spu_arch_fence(); break;
     case SPU_mfspr: DST = spu_mfspr(A); break;      /* SPRs read as zero */
     case SPU_fscrrd: DST = spu_fscrrd(A); break;    /* FPSCR reads as zero */
     /* double precision */
