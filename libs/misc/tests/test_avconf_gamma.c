@@ -14,6 +14,7 @@
 #include <assert.h>
 
 /* ppu_memory.h hooks the runtime supplies; inert here. */
+uint32_t cellAudio_output_channels(void) { return 2; }   /* the audio module is not linked here */
 uint8_t* vm_base;
 int g_resv_store_active = 0;
 uint32_t g_ww_lo = 0, g_ww_hi = 0;
