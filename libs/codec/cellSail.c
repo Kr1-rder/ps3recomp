@@ -458,10 +458,14 @@ s32 cellSailDescriptorSetAutoSelection(CellSailDescriptorHandle desc, s32 enable
 
 s32 cellSailDescriptorGetUri(CellSailDescriptorHandle desc, char* uri, u32 maxLen)
 {
-    if (desc >= MAX_DESCRIPTORS || !s_descs[desc].in_use || !uri)
+    if (desc >= MAX_DESCRIPTORS || !s_descs[desc].in_use || !uri || !maxLen)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    strncpy(GUEST_PTR(uri, char*), s_descs[desc].uri, maxLen - 1);
-    uri[maxLen - 1] = '\0';
+    /* uri is a guest address: the terminator goes through GUEST_PTR too
+     * (writing uri[] directly stored to a host address that is really an EA).
+     * maxLen 0 would make maxLen - 1 wrap to 4 GiB. */
+    char* dst = GUEST_PTR(uri, char*);
+    strncpy(dst, s_descs[desc].uri, maxLen - 1);
+    dst[maxLen - 1] = '\0';
     return CELL_OK;
 }
 
