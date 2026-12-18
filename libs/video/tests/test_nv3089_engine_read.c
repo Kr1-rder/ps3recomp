@@ -126,6 +126,7 @@ int main(void)
     ppu_vm_size = vm_size;
     ppu_hle_inject_base = vm_size;
     s_config.localAddress = LOCAL_BASE;
+    s_config.localSize    = 0x00400000u;   /* gcm_local_span refuses a copy past it */
 
     blit_case("2:1 resolve, no source offset", 16, 2, 0x00, 1);
     blit_case("2:1 resolve, one texel source offset (in_uv 0x10)", 16, 2, 0x10, 1);
