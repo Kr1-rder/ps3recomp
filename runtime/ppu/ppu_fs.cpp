@@ -100,7 +100,7 @@ extern "C" const char* ppu_vfs_root = ".";
 #define CELL_OK              0
 #define CELL_FS_ENOENT       (-2147418106)   /* 0x80010006 -- was -2147418090, which is 0x80010016 = CELL_ENOTCONN, not ENOENT */
 #define CELL_FS_EISDIR       (-2147418094)   /* 0x80010012 */
-#define CELL_FS_EIO          (-2147418111)
+#define CELL_FS_EIO          (-2147418069)
 #define CELL_FS_ENOSYS       (-2147418109)   /* 0x80010003 */
 #define CELL_FS_EBADF        ((int32_t)0x8001002Au)
 #define CELL_FS_S_IFDIR      0x4000u

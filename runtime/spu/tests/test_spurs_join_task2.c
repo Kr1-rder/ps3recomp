@@ -196,7 +196,7 @@ int main(void)
 
     /* The timeout knob. */
     unsetenv("PS3_SPURS_JOIN2_TIMEOUT_MS");
-    CHECK_EQ_U32(spurs_join2_timeout_ms(), 10000);
+    CHECK_EQ_U32(spurs_join2_timeout_ms(), 1000);
     setenv("PS3_SPURS_JOIN2_TIMEOUT_MS", "0", 1);
     CHECK_EQ_U32(spurs_join2_timeout_ms(), 0);
 

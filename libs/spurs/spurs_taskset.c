@@ -164,13 +164,13 @@ static uint64_t spurs_join2_now_ms(void)
  * before giving up. On a PS3 the wait has no end; here a task whose exit the
  * runtime does not see (an exit path it does not model) would hang the caller
  * forever, where before these imports were implemented the call returned at
- * once. So the wait is bounded, 10 s unless PS3_SPURS_JOIN2_TIMEOUT_MS says
+ * once. So the wait is bounded, 1 s unless PS3_SPURS_JOIN2_TIMEOUT_MS says
  * otherwise (0: wait for ever, as the PS3 does), and running out is logged. */
 uint32_t spurs_join2_timeout_ms(void)
 {
     const char* s = getenv("PS3_SPURS_JOIN2_TIMEOUT_MS");
     if (s && *s) return (uint32_t)strtoul(s, NULL, 0);
-    return 10000u;
+    return 1000u;
 }
 
 /* cellSpursJoinTask2 (wait != 0) and cellSpursTryJoinTask2 (wait == 0):
