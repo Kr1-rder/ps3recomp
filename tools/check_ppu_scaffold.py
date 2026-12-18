@@ -140,6 +140,7 @@ def pick_toolchain(explicit=None):
         # silently cap the ratchet's counts and hide regressions above it.
         return "windows-clang-cl", [cxx, "/std:c++20", "/c", "/W0", "/EHsc",
                                     "/D_CRT_SECURE_NO_WARNINGS",
+                                    "/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
                                     "/clang:-ferror-limit=0"]
 
     if not cxx:
