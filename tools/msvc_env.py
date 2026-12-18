@@ -23,6 +23,59 @@ import tempfile
 _CACHED = None
 
 
+def _oem_codepage():
+    """The console (OEM) code page cmd.exe writes `set` output in, or None."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        cp = ctypes.windll.kernel32.GetOEMCP()
+        return "cp%d" % cp if cp else None
+    except (ImportError, AttributeError, OSError):
+        return None
+
+
+def decode_output(data, oem=None):
+    """Decode bytes printed by cmd.exe (vcvars + `set`) into str, never raising.
+
+    cmd writes in the console's OEM code page (cp437/cp850/cp1252...), not
+    UTF-8 and not the ANSI code page Python's text=True uses, so a user name
+    or install path with a non-ASCII letter made the old text=True decode
+    either raise UnicodeDecodeError (which subprocess does not catch, so the
+    whole tool crashed) or mangle the variable. Order: strict UTF-8 (what
+    a `chcp 65001` console prints, and plain ASCII), then the OEM code page
+    (`oem` if given, else GetOEMCP), then the locale's preferred encoding,
+    then mbcs, and finally UTF-8 with errors='replace' so a single bad byte
+    costs one character rather than the whole environment.
+    """
+    if isinstance(data, str):
+        return data
+    if oem is None:
+        oem = _oem_codepage()
+    import locale
+    candidates = ["utf-8", oem, locale.getpreferredencoding(False), "mbcs"]
+    seen = set()
+    for enc in candidates:
+        if not enc or enc.lower() in seen:
+            continue
+        seen.add(enc.lower())
+        try:
+            return data.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue   # unknown codec (mbcs off Windows) or not this encoding
+    return data.decode("utf-8", errors="replace")
+
+
+def parse_set_output(text, env=None):
+    """Fold `set` output (NAME=value lines) into env (a new dict if None)."""
+    env = {} if env is None else env
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key:
+            env[key] = value
+    return env
+
+
 def find_vcvars():
     """Path to vcvars64.bat, newest install first, or None."""
     if os.name != "nt":
@@ -73,12 +126,11 @@ def environ():
                 f.write("@echo off\n")
                 f.write('call "%s" >nul 2>&1\n' % vcvars)
                 f.write("set\n")
-            out = subprocess.run(["cmd", "/c", bat], capture_output=True,
-                                 text=True, timeout=120).stdout
-            for line in out.splitlines():
-                key, sep, value = line.partition("=")
-                if sep and key:
-                    env[key] = value
+            # Bytes, decoded by decode_output: cmd prints in the OEM code
+            # page, which text=True would decode with the ANSI one.
+            raw = subprocess.run(["cmd", "/c", bat], capture_output=True,
+                                 timeout=120).stdout
+            parse_set_output(decode_output(raw), env)
         except (OSError, subprocess.SubprocessError):
             pass   # fall through to the unmodified environment
         finally:
