@@ -4,6 +4,8 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # tools/ also under python -I
 from gen_hle_nids import scan
 from nid_database import compute_nid
 

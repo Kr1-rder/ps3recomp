@@ -8,6 +8,8 @@ sources=['spu_channels.c','spu_drain.c','spu_jobcap.c','spu_lockstep.c','spu_coh
 env={k:v for k,v in os.environ.items() if not k.startswith(('SPU_','SPURS_','YDKJ_','LBP_','GH3_'))}
 with tempfile.TemporaryDirectory(prefix='spu-interrupt-branches-') as tmp:
  tmp=Path(tmp)
+ import sys
+ sys.path.insert(0, str(Path(__file__).resolve().parent))  # tools/ also under python -I
  from spu_disasm import spu_decode
  from spu_lifter import SPULifter
  codes={0x35080000,0x35082500,0x35040100}

@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # tools/ also under python -I
 from check_ppu_scaffold import stub_header
 
 ROOT = Path(__file__).resolve().parents[1]

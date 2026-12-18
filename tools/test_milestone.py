@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # tools/ also under python -I
 from msvc_env import find_vcvars
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

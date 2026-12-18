@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # tools/ also under python -I
 from gen_hle_nids import scan
 root=Path(__file__).resolve().parents[1]
 assert (0x626E8518,'cellGcmMapEaIoAddressWithFlags') in scan(root/'libs/video/cellGcmSys.c'), 'Missing flagged IO mapping registration'

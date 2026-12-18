@@ -822,6 +822,7 @@ int64_t sys_fs_opendir(ppu_context* ctx)
 
     d->active = 1;
     strncpy(d->path, host_path, sizeof(d->path) - 1);
+    d->path[sizeof(d->path) - 1] = '\0';
 
     int32_t dir_fd = slot + 1;
     write_be32(fd_out, (uint32_t)dir_fd);
@@ -879,8 +880,9 @@ int64_t sys_fs_readdir(ppu_context* ctx)
 
     if (dirent_addr != 0 && name != NULL) {
         uint8_t* out = (uint8_t*)vm_to_host(dirent_addr);
-        uint8_t namlen = (uint8_t)strlen(name);
-        if (namlen > 255) namlen = 255;
+        /* Clamp before narrowing: casting first wrapped a 300-byte name to 44. */
+        size_t len = strlen(name);
+        uint8_t namlen = (uint8_t)(len > 255 ? 255 : len);
 
         out[0] = is_dir ? 1 : 2;  /* d_type: 1=dir, 2=regular */
         out[1] = namlen;
