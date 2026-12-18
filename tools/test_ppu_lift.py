@@ -695,6 +695,303 @@ def build_vcases():
 build_vcases()
 
 # ---------------------------------------------------------------------------
+# Mixed-state cases (XCASES): one instruction run against any of GPRs, VRs,
+# FPRs, CR/XER/FPSCR/VSCR, the reservation and stub memory, with every
+# expectation computed here. This is the tranche for the instructions the
+# tables above could not reach: the VMX estimates/conversions/whole-vector
+# shifts (which also need VSCR in and out), the Cell unaligned vector loads
+# and stores and lvsl/lvsr (memory + GPR address), the FPU ops that read or
+# write FPSCR, the CR field moves, the time base, the reservation pair and
+# dcbz. Expected values are PowerISA 2.02 / Cell (the conventions ppu_vmx.h
+# documents: NaN operands propagate quieted, a NaN made from non-NaN operands
+# is the default QNaN, VSCR[NJ] flushes denormals).
+# ---------------------------------------------------------------------------
+
+XCASES = []
+
+def xcase(name, word, *, gpr=None, vr=None, fpr=None, mem=None, cr=None, xer=None,
+          fpscr=None, vscr=None, resv=None,
+          e_gpr=None, e_vr=None, e_fpr=None, e_mem=None, e_cr=None, e_fpscr=None,
+          e_vscr=None, e_resv=None, comment_ok=False):
+    """gpr {i: v}; vr {i: 16 bytes}; fpr {i: raw64}; mem {addr: bytes};
+    resv (addr, value). Expectations: e_gpr [(i, v, mask)], e_vr {i: bytes},
+    e_fpr [(i, raw64, mask)], e_mem {addr: bytes}, e_cr (value, mask),
+    e_fpscr / e_vscr values, e_resv addr. comment_ok: the instruction is a
+    hint whose correct lowering is a comment (memory must still be intact)."""
+    XCASES.append(dict(name=name, word=word, gpr=gpr or {}, vr=vr or {}, fpr=fpr or {},
+                       mem=mem or {}, cr=cr, xer=xer, fpscr=fpscr, vscr=vscr, resv=resv,
+                       e_gpr=e_gpr or [], e_vr=e_vr or {}, e_fpr=e_fpr or [],
+                       e_mem=e_mem or {}, e_cr=e_cr, e_fpscr=e_fpscr, e_vscr=e_vscr,
+                       e_resv=e_resv, comment_ok=comment_ok))
+
+def f32u(f):  return struct.unpack(">I", struct.pack(">f", f))[0]
+def d64u(d):  return struct.unpack(">Q", struct.pack(">d", d))[0]
+def f32r(d):  return struct.unpack(">f", struct.pack(">f", d))[0]   # round to single
+def be_wu(vals): return be_w(vals)                                    # lanes given as raw bits
+
+PINF32, NINF32, QNAN32 = 0x7F800000, 0xFF800000, 0x7FC00000
+PINF64, NINF64, QNAN64 = 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000000
+VMX_NJ, VMX_SAT = 0x00010000, 0x00000001
+
+def x31(xo, rt, ra, rb, rc=0):
+    return (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1) | rc
+
+def fp_a(op, xo5, frt, fra, frb, frc, rc=0):
+    return (op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo5 << 1) | rc
+
+def ref_vsl128(a, n, left):
+    v = int.from_bytes(a, "big")
+    v = (v << n) & ((1 << 128) - 1) if left else v >> n
+    return v.to_bytes(16, "big")
+
+def ref_vpkpx(words):
+    out = []
+    for w in words:
+        out.append(((w >> 24) & 1) << 15 | ((w >> 19) & 0x1F) << 10
+                   | ((w >> 11) & 0x1F) << 5 | ((w >> 3) & 0x1F))
+    return be_h(out)
+
+def ref_vupkpx(halves):
+    out = b""
+    for h in halves:
+        out += bytes([0xFF if h & 0x8000 else 0, (h >> 10) & 0x1F, (h >> 5) & 0x1F, h & 0x1F])
+    return out
+
+def build_xcases():
+    VD, VA, VB, VC = 2, 3, 4, 5
+    seqA = bytes(range(0x00, 0x10))
+    seqB = bytes(range(0x10, 0x20))
+
+    # --- vperm / vsldoi / vsel (byte moves) --------------------------------
+    ctl = bytes([0x1F, 0x00, 0x10, 0x0F, 0xE5, 0x35, 0x08, 0x18,
+                 0x01, 0x11, 0xFF, 0x20, 0x07, 0x17, 0x0A, 0x1A])
+    want = bytes((seqA + seqB)[c & 0x1F] for c in ctl)
+    xcase("vperm control bits 0-2 ignored", va_form(43, VD, VA, VB, VC),
+          vr={VA: seqA, VB: seqB, VC: ctl}, e_vr={VD: want})
+    xcase("vperm vD aliases vC", va_form(43, VC, VA, VB, VC),
+          vr={VA: seqA, VB: seqB, VC: ctl}, e_vr={VC: want})
+    for sh in (0, 3, 15):
+        xcase(f"vsldoi sh={sh}", va_form(44, VD, VA, VB, sh),
+              vr={VA: seqA, VB: seqB}, e_vr={VD: (seqA + seqB)[sh:sh + 16]})
+    msk = bytes([0xFF, 0x00, 0xF0, 0x0F] * 4)
+    xcase("vsel", va_form(42, VD, VA, VB, VC), vr={VA: seqA, VB: seqB, VC: msk},
+          e_vr={VD: bytes((a & ~c | b & c) & 0xFF for a, b, c in zip(seqA, seqB, msk))})
+
+    # --- VMX float: estimates (exact where the true value is representable) --
+    xcase("vrefp", vx_form(266, VD, 0, VB),
+          vr={VB: be_f([2.0, -4.0, 0.0, -0.0])},
+          e_vr={VD: be_wu([f32u(0.5), f32u(-0.25), PINF32, NINF32])})
+    xcase("vrefp NaN quieted, inf", vx_form(266, VD, 0, VB),
+          vr={VB: be_wu([0x7F800001, 0xFFC00123, PINF32, NINF32])},
+          e_vr={VD: be_wu([0x7FC00001, 0xFFC00123, 0x00000000, 0x80000000])})
+    xcase("vrefp NJ flushes denormal input", vx_form(266, VD, 0, VB), vscr=VMX_NJ,
+          vr={VB: be_wu([0x00000001, 0x80400000, f32u(1.0), f32u(0.25)])},
+          e_vr={VD: be_wu([PINF32, NINF32, f32u(1.0), f32u(4.0)])}, e_vscr=VMX_NJ)
+    xcase("vrsqrtefp", vx_form(330, VD, 0, VB),
+          vr={VB: be_f([4.0, 0.25, 0.0, -1.0])},
+          e_vr={VD: be_wu([f32u(0.5), f32u(2.0), PINF32, QNAN32])})
+    xcase("vrsqrtefp -0 inf NaN", vx_form(330, VD, 0, VB),
+          vr={VB: be_wu([0x80000000, PINF32, f32u(16.0), 0xFF800005])},
+          e_vr={VD: be_wu([NINF32, 0, f32u(0.25), 0xFFC00005])})
+    xcase("vlogefp", vx_form(458, VD, 0, VB),
+          vr={VB: be_f([8.0, 1.0, 0.5, 0.0])},
+          e_vr={VD: be_wu([f32u(3.0), f32u(0.0), f32u(-1.0), NINF32])})
+    xcase("vlogefp negative, +inf", vx_form(458, VD, 0, VB),
+          vr={VB: be_wu([f32u(-1.0), PINF32, f32u(1024.0), f32u(0.125)])},
+          e_vr={VD: be_wu([QNAN32, PINF32, f32u(10.0), f32u(-3.0)])})
+    xcase("vexptefp", vx_form(394, VD, 0, VB),
+          vr={VB: be_wu([f32u(3.0), f32u(0.0), f32u(-1.0), NINF32])},
+          e_vr={VD: be_wu([f32u(8.0), f32u(1.0), f32u(0.5), 0])})
+    xcase("vexptefp +inf, overflow", vx_form(394, VD, 0, VB),
+          vr={VB: be_wu([PINF32, f32u(200.0), f32u(-10.0), f32u(10.0)])},
+          e_vr={VD: be_wu([PINF32, PINF32, f32u(2.0 ** -10), f32u(1024.0)])})
+
+    # --- VMX int <-> float conversions (UIMM scale in the vA field) --------
+    xcase("vcfsx uimm=1", vx_form(842, VD, 1, VB),
+          vr={VB: be_w([-1, 3, 0x80000000, 7])},
+          e_vr={VD: be_f([-0.5, 1.5, -(2.0 ** 30), 3.5])})
+    xcase("vcfsx uimm=0 rounds", vx_form(842, VD, 0, VB),
+          vr={VB: be_w([0x7FFFFFFF, 0x01000001, 0, -16777217])},
+          e_vr={VD: be_f([2147483648.0, 16777216.0, 0.0, -16777216.0])})
+    xcase("vcfux uimm=4", vx_form(778, VD, 4, VB),
+          vr={VB: be_w([0xFFFFFFFF, 16, 1, 0])},
+          e_vr={VD: be_f([2.0 ** 28, 1.0, 0.0625, 0.0])})
+    xcase("vctsxs saturates, sets SAT", vx_form(970, VD, 0, VB),
+          vr={VB: be_f([1.9, -1.9, 3e9, -3e9])},
+          e_vr={VD: be_w([1, -1, 0x7FFFFFFF, 0x80000000])}, e_vscr=VMX_SAT)
+    xcase("vctsxs uimm=1 NaN->0, no SAT", vx_form(970, VD, 1, VB),
+          vr={VB: be_wu([0x7FC00000, f32u(0.5), f32u(2.5), 0x80000000])},
+          e_vr={VD: be_w([0, 1, 5, 0])}, e_vscr=0)
+    xcase("vctsxs SAT is sticky", vx_form(970, VD, 0, VB), vscr=VMX_SAT | VMX_NJ,
+          vr={VB: be_f([1.0, 2.0, 3.0, 4.0])},
+          e_vr={VD: be_w([1, 2, 3, 4])}, e_vscr=VMX_SAT | VMX_NJ)
+    xcase("vctuxs saturates, sets SAT", vx_form(906, VD, 0, VB),
+          vr={VB: be_wu([f32u(1.9), f32u(5e9), 0x7FC00000, f32u(-2.0)])},
+          e_vr={VD: be_w([1, 0xFFFFFFFF, 0, 0])}, e_vscr=VMX_SAT)
+    xcase("vctuxs uimm=3 in range", vx_form(906, VD, 3, VB),
+          vr={VB: be_f([1.0, 0.125, 1000.0, 0.0])},
+          e_vr={VD: be_w([8, 1, 8000, 0])}, e_vscr=0)
+
+    # --- VMX packs / unpacks -------------------------------------------------
+    ha = [0x1234, 0xFF80, 0x0001, 0xABCD, 0x0100, 0x00FF, 0x8000, 0x7FFF]
+    hb = [0x0011, 0x2233, 0x4455, 0x6677, 0x8899, 0xAABB, 0xCCDD, 0xEEFF]
+    xcase("vpkuhum modulo, no SAT", vx_form(14, VD, VA, VB),
+          vr={VA: be_h(ha), VB: be_h(hb)},
+          e_vr={VD: bytes(h & 0xFF for h in ha + hb)}, e_vscr=0)
+    wa = [0x01F8F8F8, 0x00000000, 0xFEFFFFFF, 0x01081018]
+    wb = [0x00F80000, 0x0000F800, 0x000000F8, 0x01000000]
+    xcase("vpkpx", vx_form(782, VD, VA, VB), vr={VA: be_w(wa), VB: be_w(wb)},
+          e_vr={VD: ref_vpkpx(wa + wb)})
+    px = [0x8000, 0x7FFF, 0x7C00, 0x03E0, 0x001F, 0xFFFF, 0x0421, 0x1234]
+    xcase("vupkhpx", vx_form(846, VD, 0, VB), vr={VB: be_h(px)}, e_vr={VD: ref_vupkpx(px[:4])})
+    xcase("vupklpx", vx_form(974, VD, 0, VB), vr={VB: be_h(px)}, e_vr={VD: ref_vupkpx(px[4:])})
+
+    # --- VMX carry/borrow out and whole-vector shifts ----------------------
+    xcase("vaddcuw", vx_form(384, VD, VA, VB),
+          vr={VA: be_w([0xFFFFFFFF, 1, 0x80000000, 0xFFFFFFFF]),
+              VB: be_w([1, 1, 0x80000000, 0])},
+          e_vr={VD: be_w([1, 0, 1, 0])})
+    xcase("vsubcuw", vx_form(1408, VD, VA, VB),
+          vr={VA: be_w([5, 3, 0, 0x80000000]), VB: be_w([3, 5, 0, 0xFFFFFFFF])},
+          e_vr={VD: be_w([1, 0, 1, 0])})
+    pat = bytes([0x81, 0x42, 0x24, 0x18, 0xFF, 0x00, 0xA5, 0x5A,
+                 0x01, 0x80, 0x7F, 0xFE, 0x33, 0xCC, 0x0F, 0xF0])
+    for n in (0, 3, 7):
+        xcase(f"vsl by {n}", vx_form(452, VD, VA, VB), vr={VA: pat, VB: bytes([n] * 16)},
+              e_vr={VD: ref_vsl128(pat, n, True)})
+        xcase(f"vsr by {n}", vx_form(708, VD, VA, VB), vr={VA: pat, VB: bytes([n] * 16)},
+              e_vr={VD: ref_vsl128(pat, n, False)})
+    for octets in (0, 5, 15):
+        cnt = bytes([0xEE] * 15 + [(octets << 3) | 0x87])   # bits outside 1:4 ignored
+        xcase(f"vslo by {octets}", vx_form(1036, VD, VA, VB), vr={VA: pat, VB: cnt},
+              e_vr={VD: ref_vsl128(pat, 8 * octets, True)})
+        xcase(f"vsro by {octets}", vx_form(1100, VD, VA, VB), vr={VA: pat, VB: cnt},
+              e_vr={VD: ref_vsl128(pat, 8 * octets, False)})
+
+    # --- VSCR moves ----------------------------------------------------------
+    xcase("mfvscr", vx_form(1540, VD, 0, 0), vscr=VMX_NJ | VMX_SAT, vr={VD: seqB},
+          e_vr={VD: bytes(12) + bytes([0, 1, 0, 1])})
+    xcase("mtvscr", vx_form(1604, 0, 0, VB), vr={VB: bytes([0xFF] * 16)},
+          e_vscr=VMX_NJ | VMX_SAT)
+
+    # --- lvsl / lvsr: permute control from the EA's low four bits ---------
+    for ra, base, rb in ((3, 0x1000, 5), (0, 0x999, 0x2003), (3, 0x1000, 0x10)):
+        ea = (base if ra else 0) + rb
+        sh = ea & 15
+        xcase(f"lvsl RA={ra} sh={sh}", x31(6, VD, ra, 4), gpr={0: 0x999, 3: base, 4: rb},
+              e_vr={VD: bytes(range(sh, sh + 16))})
+        xcase(f"lvsr RA={ra} sh={sh}", x31(38, VD, ra, 4), gpr={0: 0x999, 3: base, 4: rb},
+              e_vr={VD: bytes(range(16 - sh, 32 - sh))})
+
+    # --- Cell unaligned vector loads / stores (lvlx/lvrx/stvlx/stvrx) -----
+    line = bytes(range(0xA0, 0xB0))
+    vsrc = bytes(range(0x10, 0x20))
+    for sh in (0, 5, 15):
+        ea = 0x400 + sh
+        for ra in (0, 3):
+            g = {0: 0x777, 3: 0x100, 4: ea if ra == 0 else ea - 0x100}
+            xcase(f"lvlx RA={ra} sh={sh}", x31(519, VD, ra, 4), gpr=g, vr={VD: bytes([0xEE] * 16)},
+                  mem={0x400: line}, e_vr={VD: line[sh:] + bytes(sh)})
+            xcase(f"lvrx RA={ra} sh={sh}", x31(551, VD, ra, 4), gpr=g, vr={VD: bytes([0xEE] * 16)},
+                  mem={0x400: line}, e_vr={VD: bytes(16 - sh) + line[:sh]})
+            xcase(f"stvlx RA={ra} sh={sh}", x31(647, VD, ra, 4), gpr=g, vr={VD: vsrc},
+                  mem={0x3F0: line, 0x400: line, 0x410: line},
+                  e_mem={0x3F0: line, 0x400: line[:sh] + vsrc[:16 - sh], 0x410: line})
+            xcase(f"stvrx RA={ra} sh={sh}", x31(679, VD, ra, 4), gpr=g, vr={VD: vsrc},
+                  mem={0x3F0: line, 0x400: line, 0x410: line},
+                  e_mem={0x3F0: line, 0x400: vsrc[16 - sh:] + line[sh:], 0x410: line})
+
+    # --- dcbz zeroes the whole 128-byte line; dcbt touches nothing ----------
+    blob = bytes([0xCC] * 0x100)
+    xcase("dcbz RA=0", x31(1014, 0, 0, 4), gpr={0: 0x40, 4: 0x1234},
+          mem={0x1180: blob}, e_mem={0x1180: bytes([0xCC] * 0x80), 0x1200: bytes(0x80)})
+    xcase("dcbz RA=3", x31(1014, 0, 3, 4), gpr={3: 0x1000, 4: 0x27F},
+          mem={0x1180: blob}, e_mem={0x1180: bytes([0xCC] * 0x80), 0x1200: bytes(0x80)})
+    xcase("dcbt", x31(278, 0, 3, 4), gpr={3: 0x1000, 4: 0x234}, mem={0x1180: blob},
+          e_mem={0x1180: blob}, e_gpr=[(3, 0x1000, MASK64), (4, 0x234, MASK64)], comment_ok=True)
+
+    # --- FPU: estimates, select, convert, FPSCR moves -----------------------
+    FT, FA, FB, FC = 1, 2, 3, 4
+    xcase("fres", fp_a(59, 24, FT, 0, FB, 0), fpr={FB: d64u(4.0)}, e_fpr=[(FT, d64u(0.25), MASK64)])
+    xcase("fres 1/3 single", fp_a(59, 24, FT, 0, FB, 0), fpr={FB: d64u(3.0)},
+          e_fpr=[(FT, d64u(f32r(1.0 / 3.0)), MASK64)])
+    xcase("fres -0", fp_a(59, 24, FT, 0, FB, 0), fpr={FB: d64u(-0.0)}, e_fpr=[(FT, NINF64, MASK64)])
+    xcase("frsqrte", fp_a(63, 26, FT, 0, FB, 0), fpr={FB: d64u(4.0)}, e_fpr=[(FT, d64u(0.5), MASK64)])
+    xcase("frsqrte -0", fp_a(63, 26, FT, 0, FB, 0), fpr={FB: d64u(-0.0)}, e_fpr=[(FT, NINF64, MASK64)])
+    xcase("frsqrte +inf", fp_a(63, 26, FT, 0, FB, 0), fpr={FB: PINF64}, e_fpr=[(FT, 0, MASK64)])
+    # sqrt of a negative is an invalid operation: the DEFAULT QNaN, positive.
+    # x86 sqrtsd answers its negative "real indefinite" 0xFFF8...
+    xcase("frsqrte negative -> default QNaN", fp_a(63, 26, FT, 0, FB, 0),
+          fpr={FB: d64u(-1.0)}, e_fpr=[(FT, QNAN64, MASK64)])
+    xcase("frsqrte NaN propagates quieted", fp_a(63, 26, FT, 0, FB, 0),
+          fpr={FB: 0x7FF0000000000123}, e_fpr=[(FT, 0x7FF8000000000123, MASK64)])
+    xcase("fsqrt negative -> default QNaN", fp_a(63, 22, FT, 0, FB, 0),
+          fpr={FB: d64u(-4.0)}, e_fpr=[(FT, QNAN64, MASK64)])
+    xcase("fsqrt", fp_a(63, 22, FT, 0, FB, 0), fpr={FB: d64u(2.25)}, e_fpr=[(FT, d64u(1.5), MASK64)])
+    xcase("fsqrts negative -> default QNaN", fp_a(59, 22, FT, 0, FB, 0),
+          fpr={FB: d64u(-4.0)}, e_fpr=[(FT, QNAN64, MASK64)])
+    for a, pick in ((2.0, FC), (-0.0, FC), (0.0, FC), (-1.0, FB), (float("nan"), FB), (float("inf"), FC)):
+        xcase(f"fsel a={a}", fp_a(63, 23, FT, FA, FB, FC),
+              fpr={FA: d64u(a), FB: d64u(-7.0), FC: d64u(9.0)},
+              e_fpr=[(FT, d64u(9.0 if pick == FC else -7.0), MASK64)])
+    # fctiwz: only FRT[32:63] is defined (the high word is undefined)
+    for b, want in ((-2.7, 0xFFFFFFFE), (2.7, 2), (3e10, 0x7FFFFFFF), (-3e10, 0x80000000),
+                    (float("nan"), 0x80000000), (-0.5, 0), (2147483647.9, 0x7FFFFFFF)):
+        xcase(f"fctiwz b={b}", (63 << 26) | (FT << 21) | (FB << 11) | (15 << 1),
+              fpr={FB: d64u(b)}, e_fpr=[(FT, want, MASK32)])
+    xcase("mffs", (63 << 26) | (FT << 21) | (583 << 1), fpscr=0x820000F8,
+          fpr={FT: d64u(1.0)}, e_fpr=[(FT, 0x820000F8, MASK32)], e_fpscr=0x820000F8)
+    def mtfsf(flm, rc=0): return (63 << 26) | (flm << 17) | (FB << 11) | (711 << 1) | rc
+    xcase("mtfsf all fields", mtfsf(0xFF), fpscr=0, fpr={FB: 0x82000003}, e_fpscr=0x82000003)
+    xcase("mtfsf field 7 only", mtfsf(0x01), fpscr=0x80000000, fpr={FB: 0xFFFFFFFF},
+          e_fpscr=0x8000000F)
+    xcase("mtfsf cannot set FEX/VX directly", mtfsf(0xFF), fpscr=0, fpr={FB: 0x60000000},
+          e_fpscr=0)
+    xcase("mtfsf. VXSNAN+VE: VX,FEX summaries, CR1", mtfsf(0xFF, 1), fpscr=0, cr=0x12345678,
+          fpr={FB: 0x01000080}, e_fpscr=0x61000080, e_cr=(0x16345678, MASK32))
+
+    # --- CR field moves ------------------------------------------------------
+    xcase("mfcr (mfocrf FXM=0x20)", x31(19, 3, 0, 0) | (1 << 20) | (0x20 << 12),
+          cr=0x12345678, e_gpr=[(3, 0x00300000, 0x00F00000)])
+    xcase("mfcr", x31(19, 3, 0, 0), cr=0x12345678, gpr={3: MASK64},
+          e_gpr=[(3, 0x12345678, MASK64)])
+    xcase("mtcrf (mtocrf FXM=0x20)", x31(144, 3, 0, 0) | (1 << 20) | (0x20 << 12),
+          cr=0x12345678, gpr={3: 0xFFFFFFFF}, e_cr=(0x12F45678, MASK32))
+    xcase("mtcrf 0x81", x31(144, 3, 0, 0) | (0x81 << 12),
+          cr=0x12345678, gpr={3: 0xA0000009}, e_cr=(0xA2345679, MASK32))
+
+    # --- time base: mftb/mftbu and mfspr TBL/TBU (driver clock is fixed) ---
+    TB = 0x0123456789ABCDEF
+    def tbr(xo, spr): return (31 << 26) | (3 << 21) | (((spr & 31) << 5 | (spr >> 5)) << 11) | (xo << 1)
+    xcase("mftb", tbr(371, 268), e_gpr=[(3, TB, MASK64)])
+    xcase("mftbu", tbr(371, 269), e_gpr=[(3, TB >> 32, MASK64)])
+    xcase("mfspr TBL", tbr(339, 268), e_gpr=[(3, TB, MASK64)])
+    xcase("mfspr TBU", tbr(339, 269), e_gpr=[(3, TB >> 32, MASK64)])
+
+    # --- reservations: lwarx/stwcx./ldarx/stdcx. (RA=0 is literal 0) ------
+    w = bytes.fromhex("DEADBEEF")
+    d = bytes.fromhex("0123456789ABCDEF")
+    xcase("lwarx RA=0", x31(20, 3, 0, 5), gpr={0: 0x999, 5: 0x300}, mem={0x300: w},
+          e_gpr=[(3, 0xDEADBEEF, MASK64)], e_resv=0x300)
+    xcase("lwarx RA=4", x31(20, 3, 4, 5), gpr={4: 0x200, 5: 0x100}, mem={0x300: w},
+          e_gpr=[(3, 0xDEADBEEF, MASK64)], e_resv=0x300)
+    xcase("stwcx. success", x31(150, 3, 0, 5, 1), gpr={0: 0x999, 3: 0x11223344, 5: 0x300},
+          mem={0x300: w}, resv=(0x300, 0xDEADBEEF), cr=0xF0000000,
+          e_mem={0x300: bytes.fromhex("11223344")}, e_cr=(0x20000000, 0xF0000000), e_resv=0)
+    xcase("stwcx. lost reservation, SO copied", x31(150, 3, 0, 5, 1),
+          gpr={3: 0x11223344, 5: 0x300}, mem={0x300: w}, resv=(0x304, 0xDEADBEEF),
+          xer=0x80000000, e_mem={0x300: w}, e_cr=(0x10000000, 0xF0000000), e_resv=0)
+    xcase("ldarx RA=0", x31(84, 3, 0, 5), gpr={0: 0x999, 5: 0x308}, mem={0x308: d},
+          e_gpr=[(3, 0x0123456789ABCDEF, MASK64)], e_resv=0x308)
+    xcase("stdcx. success", x31(214, 3, 0, 5, 1), gpr={3: 0xA1A2A3A4A5A6A7A8, 5: 0x308},
+          mem={0x308: d}, resv=(0x308, 0x0123456789ABCDEF),
+          e_mem={0x308: bytes.fromhex("A1A2A3A4A5A6A7A8")}, e_cr=(0x20000000, 0xF0000000), e_resv=0)
+    xcase("stdcx. lost reservation", x31(214, 3, 0, 5, 1), gpr={3: 0xA1A2A3A4A5A6A7A8, 5: 0x308},
+          mem={0x308: d}, resv=(0, 0), e_mem={0x308: d}, e_cr=(0, 0xF0000000), e_resv=0)
+
+build_xcases()
+
+# ---------------------------------------------------------------------------
 # Decode/lift-only checks: FPSCR bit ops (mtfsb0/mtfsb1/mtfsfi) and the
 # VRSAVE mfspr/mtspr pair, verified directly against ppu_disasm.decode and
 # PPULifter._translate. FPSCR and VRSAVE are modelled in the context: the
@@ -801,6 +1098,70 @@ def check_barrier_lowering():
 # ---------------------------------------------------------------------------
 # C driver generation
 # ---------------------------------------------------------------------------
+
+def _c_bytes(blob):
+    return ", ".join(f"0x{b:02X}" for b in blob)
+
+def emit_xcases(out, lifter, dummy):
+    """Emit XCASES into the driver; returns how many were skipped (each skip
+    is reported on stdout, as for the other tables)."""
+    n_skip = 0
+    for i, c in enumerate(XCASES):
+        insn = ppu_disasm.decode(c["word"], 0x40000 + i * 4)
+        exp_mn = c["name"].split()[0].rstrip(".")
+        if insn.mnemonic.rstrip(".") != exp_mn:
+            print(f"ENCODING mismatch for {c['name']!r}: decoded as "
+                  f"{insn.mnemonic} {insn.operands} (word {c['word']:#010x}) -- case skipped")
+            n_skip += 1
+            continue
+        code = lifter._translate(insn, dummy)
+        if code.startswith("/*") and not c["comment_ok"]:
+            print(f"UNHANDLED by lifter: {c['name']!r} -> {code[:60]} -- case skipped")
+            n_skip += 1
+            continue
+        nm = c["name"].replace('"', "'")
+        out.append(f'    {{ /* xcase {i}: {nm} | {insn.mnemonic} {insn.operands} */')
+        out.append("      memset(ctx, 0, sizeof(*ctx)); memset(g_vm_stub, 0, sizeof(g_vm_stub));")
+        for reg, val in c["gpr"].items():
+            out.append(f"      ctx->gpr[{reg}] = 0x{val:016X}ULL;")
+        for reg, blob in c["vr"].items():
+            out.append(f"      {{ static const uint8_t _v[16] = {{ {_c_bytes(blob)} }}; "
+                       f"memcpy(&ctx->vr[{reg}], _v, 16); }}")
+        for reg, bits in c["fpr"].items():
+            out.append(f"      {{ uint64_t _b = 0x{bits:016X}ULL; memcpy(&ctx->fpr[{reg}], &_b, 8); }}")
+        for addr, blob in c["mem"].items():
+            out.append(f"      {{ static const uint8_t _m[{len(blob)}] = {{ {_c_bytes(blob)} }}; "
+                       f"memcpy(g_vm_stub + VMOFF(0x{addr:X}), _m, {len(blob)}); }}")
+        for field in ("cr", "xer", "fpscr", "vscr"):
+            if c[field] is not None:
+                out.append(f"      ctx->{field} = 0x{c[field]:08X}u;")
+        if c["resv"] is not None:
+            out.append(f"      ctx->reserve_addr = 0x{c['resv'][0]:X}ULL; "
+                       f"ctx->reserve_value = 0x{c['resv'][1]:X}ULL;")
+        out.append(f"      {code}")
+        for reg, val, mask in c["e_gpr"]:
+            out.append(f'      check_reg("{nm}", {reg}, ctx->gpr[{reg}], 0x{val:016X}ULL, 0x{mask:016X}ULL);')
+        for reg, blob in c["e_vr"].items():
+            out.append(f"      {{ static const uint8_t _w[16] = {{ {_c_bytes(blob)} }}; "
+                       f'check_vr("{nm}", (const uint8_t*)&ctx->vr[{reg}], _w); }}')
+        for reg, bits, mask in c["e_fpr"]:
+            out.append(f"      {{ uint64_t _g; memcpy(&_g, &ctx->fpr[{reg}], 8); "
+                       f'check_fpr("{nm}", {reg}, _g & 0x{mask:016X}ULL, 0x{bits & mask:016X}ULL); }}')
+        for addr, blob in c["e_mem"].items():
+            out.append(f"      {{ static const uint8_t _w[{len(blob)}] = {{ {_c_bytes(blob)} }}; "
+                       f'check_mem("{nm}", 0x{addr:X}ULL, g_vm_stub + VMOFF(0x{addr:X}), _w, {len(blob)}); }}')
+        if c["e_cr"] is not None:
+            val, mask = c["e_cr"]
+            out.append(f'      check_reg("{nm} CR", -1, ctx->cr, 0x{val:08X}ULL, 0x{mask:08X}ULL);')
+        if c["e_fpscr"] is not None:
+            out.append(f'      check_reg("{nm} FPSCR", -1, ctx->fpscr, 0x{c["e_fpscr"]:08X}ULL, 0xFFFFFFFFULL);')
+        if c["e_vscr"] is not None:
+            out.append(f'      check_reg("{nm} VSCR", -1, ctx->vscr, 0x{c["e_vscr"]:08X}ULL, 0xFFFFFFFFULL);')
+        if c["e_resv"] is not None:
+            out.append(f'      check_reg("{nm} reserve_addr", -1, ctx->reserve_addr, '
+                       f'0x{c["e_resv"]:X}ULL, 0xFFFFFFFFULL);')
+        out.append("    }")
+    return n_skip
 
 def emit_c(path):
     lifter = PPULifter()
@@ -944,6 +1305,21 @@ extern "C" uint32_t vm_read32(uint64_t a) { uint32_t v; memcpy(&v, g_vm_stub + V
 extern "C" void vm_write32(uint64_t a, uint32_t v) { v = CONF_BSWAP32(v); memcpy(g_vm_stub + VMOFF(a), &v, 4); }
 extern "C" uint64_t vm_read64(uint64_t a) { uint64_t v; memcpy(&v, g_vm_stub + VMOFF(a), 8); return CONF_BSWAP64(v); }
 extern "C" void vm_write64(uint64_t a, uint64_t v) { v = CONF_BSWAP64(v); memcpy(g_vm_stub + VMOFF(a), &v, 8); }
+/* The rest of what the header preamble (not included here) gives lifted code:
+ * the reservation macro, the store-conditional CAS over the stub, and a fixed
+ * time base so mftb and friends have a value to check. */
+#ifndef PPU_RESV_ADDR
+#define PPU_RESV_ADDR(c) (*(volatile uint64_t*)&(c)->reserve_addr)
+#endif
+extern "C" int ppu_stwcx32(uint64_t a, uint32_t expected, uint32_t val) {
+    if (vm_read32(a) != expected) return 0;
+    vm_write32(a, val); return 1;
+}
+extern "C" int ppu_stdcx64(uint64_t a, uint64_t expected, uint64_t val) {
+    if (vm_read64(a) != expected) return 0;
+    vm_write64(a, val); return 1;
+}
+extern "C" uint64_t ppu_timebase_now(void) { return 0x0123456789ABCDEFULL; }
 """)
     out.append("int main(void) {")
     out.append("    ppu_context* ctx = &g_ctx;")
@@ -1080,6 +1456,8 @@ extern "C" void vm_write64(uint64_t a, uint64_t v) { v = CONF_BSWAP64(v); memcpy
                                f'printf("FAIL {nm}: wrong element or address\\n"); ++g_fail; }} }}')
                     n_vector_memory += 1
 
+    n_encoding_skipped += emit_xcases(out, lifter, dummy)
+
     out.append("""
     printf("\\n[ppu-conformance] %d checks passed, %d FAILED, %d skipped\\n",
            g_pass, g_fail, g_skip);
@@ -1089,7 +1467,7 @@ extern "C" void vm_write64(uint64_t a, uint64_t v) { v = CONF_BSWAP64(v); memcpy
     text = "\n".join(out)
     with open(path, "w") as f:
         f.write(text)
-    n_total = len(CASES) + len(VCASES) + n_vector_memory
+    n_total = len(CASES) + len(VCASES) + n_vector_memory + len(XCASES)
     print(f"wrote {path}: {n_total - n_encoding_skipped} cases "
           f"({n_encoding_skipped} skipped at generation)")
 
