@@ -120,6 +120,7 @@ s32 sceNpTrophyDestroyContext(SceNpTrophyContext context);
 
 s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle);
 s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle);
+s32 sceNpTrophyAbortHandle(SceNpTrophyHandle handle);
 
 /* Real ABI: (context, handle, statusCb, arg, options).  statusCb is a guest
  * OPD for SceNpTrophyStatusCallback(context, status, completed, total, arg);

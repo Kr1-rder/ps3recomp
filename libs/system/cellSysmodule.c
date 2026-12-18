@@ -84,6 +84,17 @@ static const char* sysmodule_id_to_name(u16 id)
 s32 cellSysmoduleInitialize(void) { return CELL_OK; }
 s32 cellSysmoduleFinalize(void)   { return CELL_OK; }
 
+/* cellSysmoduleSetMemcontainer(sys_memory_container_t id): the container the
+ * next system-module loads take their memory from. The HLE modules take none,
+ * so there is nothing to record and nothing to write; RPCS3 answers CELL_OK
+ * likewise. Registered so the title's call is answered by name rather than by
+ * the unresolved-NID default. */
+s32 cellSysmoduleSetMemcontainer(u32 ct_id)
+{
+    printf("[cellSysmodule] SetMemcontainer(0x%08X)\n", ct_id);
+    return CELL_OK;
+}
+
 s32 cellSysmoduleLoadModule(u16 id)
 {
     printf("[cellSysmodule] LoadModule(id=0x%04X '%s')\n",

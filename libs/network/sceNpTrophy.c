@@ -102,6 +102,7 @@ typedef struct {
 
 typedef struct {
     int in_use;
+    int aborted;   /* sceNpTrophyAbortHandle: the work it was for answers ABORT */
 } TrophyHandle;
 
 /* ID zero is the firmware invalid sentinel; retain all four usable slots. */
@@ -499,7 +500,29 @@ s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
         return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
 
     s_handles[handle].in_use = 0;
+    s_handles[handle].aborted = 0;
     printf("[sceNpTrophy] DestroyHandle(handle=%d)\n", handle);
+    return CELL_OK;
+}
+
+/* sceNpTrophyAbortHandle(handle): cancels what the handle is being used for
+ * (a RegisterContext's installation, the slow one, is what titles abort when
+ * the player backs out). Nothing here runs in the background, so there is
+ * nothing to stop: the handle is marked, and work started with it from now on
+ * answers SCE_NP_TROPHY_ERROR_ABORT until it is destroyed, as RPCS3 models
+ * it. NOT_INITIALIZED before sceNpTrophyInit, INVALID_HANDLE for a handle not
+ * created. It was unregistered; God of War: Ascension imports it. */
+s32 sceNpTrophyAbortHandle(SceNpTrophyHandle handle)
+{
+    if (!s_trophy_initialized)
+        return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+
+    if (handle <= 0 || handle > SCE_NP_TROPHY_MAX_HANDLES ||
+        !s_handles[handle].in_use)
+        return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
+
+    s_handles[handle].aborted = 1;
+    printf("[sceNpTrophy] AbortHandle(handle=%d)\n", handle);
     return CELL_OK;
 }
 
@@ -521,6 +544,9 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
     if (handle <= 0 || handle > SCE_NP_TROPHY_MAX_HANDLES ||
         !s_handles[handle].in_use)
         return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
+
+    if (s_handles[handle].aborted)
+        return SCE_NP_TROPHY_ERROR_ABORT;
 
     if (s_contexts[context].registered)
         return SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG;

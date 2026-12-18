@@ -1083,6 +1083,87 @@ s32 sys_prx_get_module_id_by_name(const char* name, u64 flags, u32* id)
     return (s32)0x8001112E;   /* CELL_PRX_ERROR_UNKNOWN_MODULE */
 }
 
+/* sys_prx_load_module and its by-fd / on-memory-container forms.
+ *
+ * The answer is a PRX id: a positive lv2 object id, or an error. The firmware
+ * modules (/dev_flash/...) are the runtime's HLE libraries, already "loaded",
+ * so each load of one gets a fresh id as RPCS3 gives one for a library it
+ * answers itself. A path outside /dev_flash names a file of the title's: a
+ * file that is not there is CELL_ENOENT; one that is there cannot be loaded by
+ * this runtime (no PRX linking here), which is logged, and it gets an id too so
+ * a title that only probes for it goes on. A null or empty path is
+ * CELL_EFAULT / CELL_PRX_ERROR_UNKNOWN_MODULE. The fd forms cannot tell what
+ * the fd holds and answer an id.
+ *
+ * They were unregistered: CELL_OK, which is PRX id 0 -- an id no object has.
+ * God of War: Ascension imports all four (the game names no .sprx of its own). */
+extern void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size);
+static u32 s_prx_next_id = 0x23000000u;
+static s32 prx_new_id(void) { return (s32)__atomic_add_fetch(&s_prx_next_id, 1u, __ATOMIC_RELAXED); }
+
+static s32 prx_load_path(const char* path, const char* how)
+{
+    const char* p = (const char*)yz_g2h(path);
+    if (!p) return (s32)CELL_EFAULT;
+    if (!*p) return (s32)0x8001112E;   /* CELL_PRX_ERROR_UNKNOWN_MODULE */
+    if (strncmp(p, "/dev_flash/", 11) == 0) {
+        s32 id = prx_new_id();
+        printf("[sysPrxForUser] %s('%s') -> id 0x%08X (a firmware module: the runtime's HLE)\n", how, p, (u32)id);
+        return id;
+    }
+    char host[1024];
+    host[0] = 0;
+    sys_fs_translate_path(p, host, (int)sizeof host);
+    FILE* f = host[0] ? fopen(host, "rb") : NULL;
+    if (!f) {
+        printf("[sysPrxForUser] %s('%s') -> CELL_ENOENT\n", how, p);
+        return (s32)CELL_ENOENT;
+    }
+    fclose(f);
+    s32 id = prx_new_id();
+    fprintf(stderr, "[sysPrxForUser] %s('%s'): the runtime cannot load a title's PRX; "
+                    "id 0x%08X with nothing behind it\n", how, p, (u32)id);
+    return id;
+}
+
+s32 sys_prx_load_module(const char* path, u64 flags, void* pOpt)
+{
+    (void)flags; (void)pOpt;
+    return prx_load_path(path, "sys_prx_load_module");
+}
+
+s32 sys_prx_load_module_on_memcontainer(const char* path, u32 mem_ct, u64 flags, void* pOpt)
+{
+    (void)mem_ct; (void)flags; (void)pOpt;
+    return prx_load_path(path, "sys_prx_load_module_on_memcontainer");
+}
+
+s32 sys_prx_load_module_by_fd(s32 fd, u64 offset, u64 flags, void* pOpt)
+{
+    (void)flags; (void)pOpt;
+    s32 id = prx_new_id();
+    fprintf(stderr, "[sysPrxForUser] sys_prx_load_module_by_fd(fd=%d, off=0x%llX) -> id 0x%08X "
+                    "(not loaded: no PRX linking here)\n", fd, (unsigned long long)offset, (u32)id);
+    return id;
+}
+
+s32 sys_prx_load_module_on_memcontainer_by_fd(s32 fd, u64 offset, u32 mem_ct, u64 flags, void* pOpt)
+{
+    (void)mem_ct;
+    return sys_prx_load_module_by_fd(fd, offset, flags, pOpt);
+}
+
+/* sys_prx_register_library(void* library): registers a library a title
+ * builds itself so later PRXs can import from it. Nothing here imports from a
+ * title's libraries, so there is nothing to record; it has no outputs. */
+s32 sys_prx_register_library(void* library)
+{
+    static int n;
+    if (PS3_LOG_FIRST(n, 4))
+        printf("[sysPrxForUser] sys_prx_register_library(0x%08X)\n", (u32)(uintptr_t)library);
+    return CELL_OK;
+}
+
 /* ---------------------------------------------------------------------------
  * Random number generation
  *
