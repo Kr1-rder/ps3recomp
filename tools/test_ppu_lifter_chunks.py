@@ -60,7 +60,8 @@ def snapshot(out):
 
 def chunk_of(snap, name):
     return [f for f, (_, txt) in snap.items()
-            if f.startswith("ppu_recomp_") and f"void {name}(ppu_context* ctx) {{" in txt]
+            if f.startswith("ppu_recomp_") and (f"void {name}(ppu_context* ctx) {{" in txt
+                                                  or f"void {name}(ppu_context* PPU_CTXR ctx PPU_NOESC) {{" in txt)]
 
 
 def main() -> int:

@@ -156,7 +156,10 @@ class Run(unittest.TestCase):
             (root / 'driver.c').write_text(DRIVER)
             exe = root / ('run.exe' if sys.platform == 'win32' else 'run')
             built = subprocess.run([cc, '-O1', '-DSPU_LS_NO_DIAG', '-I', str(RUNTIME), '-o', str(exe),
-                                    str(root / 'lifted.c'), str(root / 'driver.c'), '-lm'],
+                                    str(root / 'lifted.c'), str(root / 'driver.c'),
+                                    # no libm to ask for on Windows: clang there targets the MSVC runtime, and -lm
+                                    # becomes a request for m.lib
+                                    *([] if sys.platform == 'win32' else ['-lm'])],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
