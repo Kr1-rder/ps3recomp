@@ -430,6 +430,13 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
         t->prof_pc = lr;
 }
 
+#if defined(__GNUC__) && !defined(_WIN32)
+/* The game build defines these; a bare library build on POSIX (CI, tests) has
+ * no game, so weak fallbacks keep it linking. A real definition wins. */
+__attribute__((weak)) uint32_t g_sc_inflight[64];
+__attribute__((weak)) uint32_t ppu_prof_resolve_host(void* ra) { (void)ra; return 0; }
+#endif
+
 /* For a hang dump: each live guest thread's name, the lv2 syscall it is in
  * (0 for none; g_sc_inflight), its last syscall/HLE call site and its guest
  * registers and call chain (ppu_dump_guest_stack). The main thread's context
