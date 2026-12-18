@@ -83,8 +83,14 @@ holds `gpr[32]`, `fpr[32]`, `vr[32]` VMX, `cr/lr/ctr/xer/...`). Output is C++
 - `ppu_recomp_register()` populates the runtime address→function map.
 
 **ISA coverage**: ~99.8% on real Uncharted code (measured by counting
-`/* TODO */` no-ops). Remaining gaps are a few VMX ops the *disassembler*
-doesn't decode (`op31_x983`, `vmx_x1098`), not the lifter.
+`/* TODO */` no-ops). An exhaustive opcode sweep now finds every user-mode
+PPU, FPU and VMX encoding decoded by name and lifted; the only `op31_x`/
+`.word` placeholders left for architected instructions are the privileged
+`mfmsr`/`mtmsr`/`mtmsrd`/`rfid` (lv2's, never in a title), and `mtspr` to
+TBL/TBU stays a no-op (hypervisor-only). `tools/test_ppu_lift.py` runs the
+VMX estimates/conversions/shifts, the Cell unaligned vector loads and stores,
+the FPSCR moves, the CR field moves, the time base and the reservation pair
+against PowerISA reference values.
 
 ---
 

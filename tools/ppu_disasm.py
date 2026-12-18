@@ -1069,6 +1069,16 @@ def decode(insn: int, addr: int = 0) -> Instruction:
             # Sum across
             1928: "vsumsws", 1672: "vsum2sws",
             1544: "vsum4ubs", 1800: "vsum4sbs", 1608: "vsum4shs",
+
+            # Carry/borrow out, whole-vector shifts by bits (vsl/vsr) and by
+            # octets (vslo/vsro), and the 1:5:5:5 pixel pack. These decoded as
+            # vmx_x384/x1408/x452/x708/x1036/x1100/x782: the lifter routes
+            # opcode 4 by XO so they always lifted, but listings, the
+            # conformance suite's mnemonic check and any mnemonic-keyed tool
+            # saw a placeholder.
+            384: "vaddcuw", 1408: "vsubcuw",
+            452: "vsl", 708: "vsr", 1036: "vslo", 1100: "vsro",
+            782: "vpkpx",
         }
         if xo_full in vmx_vx:
             result.mnemonic = vmx_vx[xo_full]
@@ -1094,6 +1104,13 @@ def decode(insn: int, addr: int = 0) -> Instruction:
             result.mnemonic = vmx_simm[xo_full]
             simm = va - 32 if va >= 16 else va
             result.operands = f"v{vd}, {simm}"
+            return result
+
+        # Pixel unpacks: vD, vB (vA reserved), like vupkhsb/vupklsb.
+        vmx_upkpx = {846: "vupkhpx", 974: "vupklpx"}
+        if xo_full in vmx_upkpx:
+            result.mnemonic = vmx_upkpx[xo_full]
+            result.operands = f"v{vd}, v{vb}"
             return result
 
         # VSCR moves: mfvscr vD (only vD), mtvscr vB (only vB).

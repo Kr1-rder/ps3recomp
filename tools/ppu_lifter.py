@@ -523,6 +523,10 @@ static inline double ppu_fadd(double a, double b) { return ppu_fp_bin(a, b, a + 
 static inline double ppu_fsub(double a, double b) { return ppu_fp_bin(a, b, a - b); }
 static inline double ppu_fmul(double a, double b) { return ppu_fp_bin(a, b, a * b); }
 static inline double ppu_fdiv(double a, double b) { return ppu_fp_bin(a, b, a / b); }
+/* Square root of a negative (or -inf) is an invalid operation: the default
+ * QNaN. Host sqrt answers x86's negative "real indefinite" 0xFFF8... instead. */
+static inline double ppu_fsqrt(double b) { return ppu_fp_bin(b, b, sqrt(b)); }
+static inline double ppu_frsqrte(double b) { return ppu_fp_bin(b, b, 1.0 / sqrt(b)); }
 /* FRT = (neg_res ? - : +)([FRA*FRC] + (neg_b ? -FRB : FRB)), fused.
  * NaN priority: FRA, FRB, FRC (negations never apply to propagated NaNs). */
 static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int neg_res)
@@ -2458,6 +2462,13 @@ class PPULifter:
                 if mn == "mfspr":
                     return f"ctx->gpr[{g}] = ctx->vrsave;"
                 return f"ctx->vrsave = (uint32_t)ctx->gpr[{g}];"
+            # TBL/TBU (SPR 268/269) read through mfspr: the same user-readable
+            # time base as mftb/mftbu (RPCS3's MFSPR serves both). Writing them
+            # is hypervisor-only, so mtspr stays the no-op below.
+            if mn == "mfspr" and s in ("TBL", "268"):
+                return f"ctx->gpr[{g}] = ppu_timebase_now();"
+            if mn == "mfspr" and s in ("TBU", "269"):
+                return f"ctx->gpr[{g}] = (ppu_timebase_now() >> 32);"
             if spr_field is None:
                 return f"/* {mn} {insn.operands}: unsupported SPR -- no-op */;"
             if mn == "mfspr":
@@ -2639,15 +2650,15 @@ class PPULifter:
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
             if mn_base.endswith("s"):
-                return f"ctx->fpr[{frd}] = (double)(float)sqrt(ctx->fpr[{frb}]);"
-            return f"ctx->fpr[{frd}] = sqrt(ctx->fpr[{frb}]);"
+                return f"ctx->fpr[{frd}] = (double)(float)ppu_fsqrt(ctx->fpr[{frb}]);"
+            return f"ctx->fpr[{frd}] = ppu_fsqrt(ctx->fpr[{frb}]);"
 
         if mn_base in ("frsqrte", "frsqrtes"):
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
             if mn_base == "frsqrtes":
-                return f"ctx->fpr[{frd}] = (double)(float)(1.0 / sqrt(ctx->fpr[{frb}]));"
-            return f"ctx->fpr[{frd}] = 1.0 / sqrt(ctx->fpr[{frb}]);"
+                return f"ctx->fpr[{frd}] = (double)(float)ppu_frsqrte(ctx->fpr[{frb}]);"
+            return f"ctx->fpr[{frd}] = ppu_frsqrte(ctx->fpr[{frb}]);"
 
         if mn_base in ("fre", "fres"):
             frd = _reg_idx(ops[0])
