@@ -73,14 +73,16 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ninja-build libsdl2-dev
 
-      # clang-cl on Windows: the loader uses __builtin_bswap* and weak symbols
+      # _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH: VS 18's STL wants clang 22, the
+      # image has 20 (see windows.yml). clang-cl on Windows: the loader uses __builtin_bswap* and weak symbols
       # that plain MSVC does not provide (docs/BUILDING.md).
       - name: Configure
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+              -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl \
+              -DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
           else
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           fi
