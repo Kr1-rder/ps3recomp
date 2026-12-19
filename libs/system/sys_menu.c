@@ -5,6 +5,7 @@
 #include "ps3emu/ps3_settings.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,7 +96,15 @@ void ps3_menu_set_hotkey(int vk) { s_hotkey = vk > 0 && vk < 256 ? vk : 0; }
 
 int ps3_menu_active(void)
 {
-    return __atomic_load_n(&s_open, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_hold, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&s_open, __ATOMIC_ACQUIRE)) return 1;
+    if (!__atomic_load_n(&s_hold, __ATOMIC_ACQUIRE)) return 0;
+    /* holding: never past HOLD_MAX_MS, even when port 0's reports stop reaching ps3_menu_pad (a title reading only
+     * another port, a question up the whole time) */
+    lock();
+    if (s_hold && !s_open && now_ms() - s_hold_since >= HOLD_MAX_MS) __atomic_store_n(&s_hold, 0, __ATOMIC_RELEASE);
+    const int held = s_hold;
+    unlock();
+    return held;
 }
 
 unsigned ps3_menu_state(void)
@@ -278,6 +287,7 @@ static char* read_text(const char* path)
         n += got;
         if (got < 1024) break;
     }
+    if (s && ferror(f)) { free(s); s = NULL; errno = EIO; }   /* half a file is not the file */
     fclose(f);
     if (s) s[n] = 0;
     return s;
@@ -292,7 +302,12 @@ static int write_text(const char* path, const char* text)
     const size_t n = strlen(text);
     const int bad = fwrite(text, 1, n, f) != n;
     if (fclose(f) || bad) { remove(tmp); return -1; }
-    if (replace_file(tmp, path)) { remove(tmp); return -1; }
+    /* Windows: a virus scanner opening the new file, or anything reading the old one, makes the replace fail for a
+     * moment; a few tries before leaving the change for the next close */
+    for (int i = 0; replace_file(tmp, path); i++) {
+        if (i == 4) { remove(tmp); return -1; }
+        sleep_ms(25);
+    }
     return 0;
 }
 
@@ -306,8 +321,20 @@ static void item_set(Item* it, const char* v)
     snprintf(it->raw, sizeof it->raw, "%s", it->cur >= 0 ? "" : v);
 }
 
-/* The changed settings into the file; what could not be written stays changed, for the next close. */
+/* One save at a time: a close on the window's thread and a close on a pad reader's (after a reopen) would otherwise
+ * write the same temporary file together. Taken before s_lock, never under it. */
+static volatile char s_save_lock;
+
+static void save_changes_locked(void);
 static void save_changes(void)
+{
+    while (__atomic_test_and_set(&s_save_lock, __ATOMIC_ACQUIRE)) sleep_ms(1);
+    save_changes_locked();
+    __atomic_clear(&s_save_lock, __ATOMIC_RELEASE);
+}
+
+/* The changed settings into the file; what could not be written stays changed, for the next close. */
+static void save_changes_locked(void)
 {
     const char* path = ps3_settings_path();
     char sec[PS3_MENU_MAX_ITEMS][48], key[PS3_MENU_MAX_ITEMS][48], val[PS3_MENU_MAX_ITEMS][64];
@@ -326,7 +353,12 @@ static void save_changes(void)
         printf("[menu] no settings file: %d change(s) last only until the game closes\n", n);
         return;
     }
+    errno = 0;
     char* text = read_text(path);
+    if (!text && errno != ENOENT) {   /* there but not readable now (locked, a read error): never rewritten from nothing */
+        printf("[menu] could not read %s: %d change(s) not saved yet\n", path, n);
+        return;
+    }
     if (!text) text = (char*)calloc(1, 1);   /* none yet: a new one */
     for (int i = 0; i < n && text; i++) {
         char* t = ps3_menu_ini_put(text, sec[i], key[i], val[i]);

@@ -5,7 +5,20 @@
  * open (every key taken, the closing key's auto-repeat too), live settings applied at once and next-start ones only
  * written, the file written when it closes with its other lines kept, and the pad: nothing reaches the title while it
  * is open, nor after it closes until what was held is let go. */
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+/* The settings file there but not readable (Windows: the launcher or a scanner holding it): the menu's reads fail when
+ * the test says. */
+static int s_fail_read;
+static FILE* menu_test_fopen(const char* path, const char* mode)
+{
+    if (s_fail_read && !strcmp(mode, "rb")) { errno = EACCES; return NULL; }
+    return fopen(path, mode);
+}
+#define fopen menu_test_fopen
 #include "../sys_menu.c"
+#undef fopen
 
 #include <unistd.h>
 
@@ -239,6 +252,32 @@ static void test_menu(void)
     t = slurp(s_path);
     CHECK(ps3_menu_ini_get(t, "display", "mode", val, sizeof val) && !strcmp(val, "windowed"));
     free(t);
+
+    /* the file there but not readable as it closes: left as it is (not rewritten from nothing with only the menu's
+     * keys), the change kept for the next close */
+    char* before = slurp(s_path);
+    pad(0);
+    CHECK(ps3_menu_key(0x70, 0) == 1 && ps3_menu_key(0x27, 0) == 1);   /* Window: borderless */
+    s_fail_read = 1;
+    CHECK(ps3_menu_key(0x0D, 0) == 1);
+    s_fail_read = 0;
+    CHECK(s_it[2].dirty);
+    t = slurp(s_path);
+    CHECK(!strcmp(t, before) && strstr(t, "; kept\n[graphics]\n"));
+    free(t);
+    free(before);
+    pad(0);
+    CHECK(ps3_menu_key(0x70, 0) == 1 && ps3_menu_key(0x1B, 0) == 1);   /* readable again: written, the rest kept */
+    CHECK(!s_it[2].dirty);
+    t = slurp(s_path);
+    CHECK(ps3_menu_ini_get(t, "display", "mode", val, sizeof val) && !strcmp(val, "borderless"));
+    CHECK(strstr(t, "; kept\n[graphics]\n") != NULL);
+    free(t);
+
+    /* the hold after a close ends by itself once HOLD_MAX_MS is past, even with no report from port 0 */
+    CHECK(ps3_menu_active() && ps3_menu_state() == 0);
+    s_hold_since = now_ms() - HOLD_MAX_MS - 1;
+    CHECK(!ps3_menu_active());
     remove(s_path);
 }
 

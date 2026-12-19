@@ -2274,8 +2274,22 @@ emit:
             const unsigned packed = ((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8) |
                                     (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF);
             if (sysdlg) ps3_sysdlg_pad(packed, data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]);
-            else ps3_menu_pad(packed, data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X],
-                              data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]);
+            else {
+                unsigned mb = packed;
+                int mlx = data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
+                int mly = data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
+#ifdef _WIN32
+                /* The keyboard works the open menu from the window (ps3_menu_key), so its part of port 0's report is
+                 * not handed over again: an arrow (the D-pad and the left stick by default) would move or change
+                 * twice, and a two-value setting changed twice does not change. Closed and holding, the whole report
+                 * counts: Enter still held is Start. */
+                if (s_kb.connected && ps3_menu_state()) {
+                    mb &= ~(unsigned)s_kb.buttons;
+                    if (s_kb.analog_lx != 128 || s_kb.analog_ly != 128) mlx = mly = 128;
+                }
+#endif
+                ps3_menu_pad(mb, mlx, mly);
+            }
         }
         data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = 0;
         data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = 0;
