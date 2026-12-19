@@ -18,6 +18,11 @@
 int ps3_sysdlg_active(void) { return 0; }
 void ps3_sysdlg_pad(uint32_t b, int lx) { (void)b; (void)lx; }
 void ps3_sysdlg_watch(uint32_t b) { (void)b; }
+/* the settings menu (sys_menu.h): open when the test says, and what it was handed */
+static int s_menu_on;
+static unsigned s_menu_buttons, s_menu_reports;
+int ps3_menu_active(void) { return s_menu_on; }
+void ps3_menu_pad(uint32_t b, int lx, int ly) { (void)lx; (void)ly; s_menu_buttons = b; s_menu_reports++; }
 void (*g_ps3_mark_hook)(const char* kind, const char* text) = 0;
 #include <assert.h>
 #include <unistd.h>
@@ -195,6 +200,16 @@ int main(void)
     assert(a2->rumble_calls == 1 && a2->rumble_lo == 0 && a2->rumble_hi == 0);
     a2->buttons = 1u << SDL_CONTROLLER_BUTTON_A;
     assert(data_digital2(0) & CROSS_BIT);                   /* it plays again */
+    a2->buttons = 0;
+
+    /* The settings menu open: the title is handed nothing, the menu gets port 0's report (Cross is 0x4000 packed);
+     * closed, the title has the pad again. */
+    s_menu_on = 1;
+    a2->buttons = 1u << SDL_CONTROLLER_BUTTON_A;
+    assert(data_digital2(0) == 0);
+    assert(s_menu_reports > 0 && (s_menu_buttons & 0x4000u));
+    s_menu_on = 0;
+    assert(data_digital2(0) & CROSS_BIT);
     a2->buttons = 0;
     usleep((PAD_RUMBLE_RENEW_MS + 50) * 1000);
     poll_once();
