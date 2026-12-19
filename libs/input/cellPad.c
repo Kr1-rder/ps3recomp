@@ -26,6 +26,7 @@
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_settings.h"
 #include "../system/sys_dialog.h"   /* a system question takes the pad while it is up */
+#include "../system/sys_menu.h"     /* and so does the port's settings menu */
 
 /* PAD_CLOCK=flips: PAD_SCRIPT and PAD_STICK times count guest flips instead of
  * wall-clock seconds. A loaded machine runs a title at a third of its usual
@@ -523,6 +524,17 @@ const char* ps3_pad_key_name(int vk)
     for (unsigned i = 0; i < sizeof s_kb_names / sizeof s_kb_names[0]; i++)
         if (s_kb_names[i].vk == vk) return s_kb_names[i].name;
     return NULL;
+}
+
+/* The virtual-key code of a key named as [keyboard] names it ("F1", "Grave", "K"), 0 for none; for a key the port
+ * reads itself, such as system.menu_key. */
+int ps3_pad_key_vk(const char* name)
+{
+    if (!name) return 0;
+    while (*name == ' ') name++;
+    size_t n = strlen(name);
+    while (n && name[n - 1] == ' ') n--;
+    return n ? kb_vk(name, n) : 0;
 }
 
 /* The map, read once on the first poll. F11 switches the window mode and Alt
@@ -2253,11 +2265,18 @@ emit:
     if (port_no == 0 && data->len > 0)
         ps3_sysdlg_watch(((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8) |
                          (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF));
-    if (ps3_sysdlg_active()) {
-        if (port_no == 0 && data->len > 0)
-            ps3_sysdlg_pad(((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8) |
-                               (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF),
-                           data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]);
+    /* The port's settings menu (sys_menu.h) the same way: open, or just closed with something still held (the
+     * keyboard's Enter is Start), every port is handed nothing pressed; port 0's report works the menu. A question
+     * up meanwhile has the pad first. Closed and let go, ps3_menu_active is one load and the title has it all. */
+    const int sysdlg = ps3_sysdlg_active();
+    if (sysdlg || ps3_menu_active()) {
+        if (port_no == 0 && data->len > 0) {
+            const unsigned packed = ((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8) |
+                                    (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF);
+            if (sysdlg) ps3_sysdlg_pad(packed, data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]);
+            else ps3_menu_pad(packed, data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X],
+                              data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]);
+        }
         data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = 0;
         data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = 0;
         for (int _i = CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X; _i <= CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y; _i++)

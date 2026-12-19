@@ -1,0 +1,255 @@
+/* cc -std=gnu17 -I include libs/system/tests/test_sys_menu.c -o /tmp/test_sys_menu && /tmp/test_sys_menu
+ *
+ * The settings menu over the picture (sys_menu.c): value cycling, the scrolled list's first row, the INI text read
+ * and changed as ps3_settings reads and changes it, the list's order and headings, the hotkey and the keys while it is
+ * open (every key taken, the closing key's auto-repeat too), live settings applied at once and next-start ones only
+ * written, the file written when it closes with its other lines kept, and the pad: nothing reaches the title while it
+ * is open, nor after it closes until what was held is let go. */
+#include "../sys_menu.c"
+
+#include <unistd.h>
+
+static char s_path[512];
+const char* ps3_settings_path(void) { return s_path; }
+const char* ps3_settings_str(const char* section, const char* key, const char* env, const char* def)
+{
+    (void)env;
+    if (!strcmp(section, "graphics") && !strcmp(key, "cas")) return "low";   /* as if the runtime had it */
+    return def;
+}
+int ps3_settings_ieq(const char* a, const char* b)
+{
+    for (; *a && *b; a++, b++)
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    return *a == *b;
+}
+
+static unsigned failures;
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); failures++; } } while (0)
+
+static char s_applied[64];
+static int s_applies;
+static void apply_vsync(const char* v) { snprintf(s_applied, sizeof s_applied, "%s", v); s_applies++; }
+static const char* s_mode_now = "windowed";
+static const char* get_mode(void) { return s_mode_now; }
+static void apply_mode(const char* v) { s_mode_now = !strcmp(v, "borderless") ? "borderless" : "windowed"; }
+
+static const char* const k_onoff[] = { "off", "on" };
+static const char* const k_mode[] = { "windowed", "borderless" };
+static const char* const k_mode_n[] = { "Windowed", "Borderless" };
+static const char* const k_rs[] = { "1", "1.5", "2" };
+static const char* const k_rs_n[] = { "720p", "1080p", "1440p" };
+static const char* const k_sharp[] = { "off", "low", "medium", "high", "max" };
+
+static char* slurp(const char* p)
+{
+    char* t = read_text(p);
+    return t ? t : (char*)calloc(1, 1);
+}
+
+static void test_pure(void)
+{
+    CHECK(ps3_menu_cycle(0, 3, 1) == 1);
+    CHECK(ps3_menu_cycle(2, 3, 1) == 0);
+    CHECK(ps3_menu_cycle(0, 3, -1) == 2);
+    CHECK(ps3_menu_cycle(-1, 3, 1) == 0);
+    CHECK(ps3_menu_cycle(-1, 3, -1) == 2);
+    CHECK(ps3_menu_cycle(0, 0, 1) == -1);
+
+    CHECK(ps3_menu_first_row(5, 4, 10, 0) == 0);    /* all fit */
+    CHECK(ps3_menu_first_row(20, 3, 8, 0) == 0);
+    CHECK(ps3_menu_first_row(20, 8, 8, 0) == 1);    /* the cursor one past the end: one row down */
+    CHECK(ps3_menu_first_row(20, 19, 8, 0) == 12);
+    CHECK(ps3_menu_first_row(20, 5, 8, 12) == 4);   /* back up: the row above the cursor shows */
+    CHECK(ps3_menu_first_row(20, 10, 8, 5) == 5);   /* in view: it stays */
+    CHECK(ps3_menu_first_row(20, 0, 8, 7) == 0);
+
+    char v[64];
+    const char* ini = "; my settings\n[display]\nvsync = off ; I like tearing\nmode=\"borderless\"\n\n[graphics]\n"
+                      "Scaling = fsr1\r\nbad line\n# cas = high\n";
+    CHECK(ps3_menu_ini_get(ini, "display", "vsync", v, sizeof v) && !strcmp(v, "off"));
+    CHECK(ps3_menu_ini_get(ini, "DISPLAY", "mode", v, sizeof v) && !strcmp(v, "borderless"));
+    CHECK(ps3_menu_ini_get(ini, "graphics", "scaling", v, sizeof v) && !strcmp(v, "fsr1"));
+    CHECK(!ps3_menu_ini_get(ini, "graphics", "cas", v, sizeof v));        /* commented out */
+    CHECK(!ps3_menu_ini_get(ini, "graphics", "vsync", v, sizeof v));      /* another section's */
+    CHECK(!ps3_menu_ini_get(NULL, "graphics", "vsync", v, sizeof v));
+
+    char* t = ps3_menu_ini_put(ini, "display", "vsync", "on");   /* in place, its comment kept */
+    CHECK(t && strstr(t, "\nvsync = on ; I like tearing\n") && strstr(t, "; my settings\n[display]\n"));
+    free(t);
+    t = ps3_menu_ini_put(ini, "graphics", "scaling", "dlss");   /* the file's spelling of the key, its \r\n */
+    CHECK(t && strstr(t, "\nScaling = dlss\r\nbad line\n"));
+    free(t);
+    t = ps3_menu_ini_put(ini, "display", "show_fps", "overlay");   /* after the section's last key */
+    CHECK(t && strstr(t, "mode=\"borderless\"\nshow_fps = overlay\n\n[graphics]"));
+    free(t);
+    t = ps3_menu_ini_put(ini, "system", "menu_key", "F2");   /* a new section at the end */
+    CHECK(t && strstr(t, "# cas = high\n\n[system]\nmenu_key = F2\n"));
+    free(t);
+    t = ps3_menu_ini_put("", "display", "vsync", "off");
+    CHECK(t && !strcmp(t, "[display]\nvsync = off\n"));
+    free(t);
+    t = ps3_menu_ini_put("[a]\nx = 1", "a", "y", "2");   /* no line end at the end */
+    CHECK(t && !strcmp(t, "[a]\nx = 1\ny = 2\n"));
+    free(t);
+    t = ps3_menu_ini_put("[a]\nx = 1\n", "a", "x", "a;b");   /* quoted as ps3_settings quotes it */
+    CHECK(t && !strcmp(t, "[a]\nx = \"a;b\"\n"));
+    CHECK(t && ps3_menu_ini_get(t, "a", "x", v, sizeof v) && !strcmp(v, "a;b"));
+    free(t);
+}
+
+/* Reports as cellPad hands them over while the menu is active. */
+static void pad(uint32_t b) { if (ps3_menu_active()) ps3_menu_pad(b, 128, 128); }
+
+static void test_menu(void)
+{
+    snprintf(s_path, sizeof s_path, "/tmp/test_sys_menu_%d.ini", (int)getpid());
+    FILE* f = fopen(s_path, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("; kept\n[graphics]\nrender_scale = 2 ; mine\n[display]\nvsync = on\n", f);
+        fclose(f);
+    }
+
+    /* added before the renderer says it draws: nothing opens */
+    CHECK(ps3_menu_add("graphics", "render_scale", "Internal resolution", k_rs, k_rs_n, 3, "1", NULL, NULL) == 0);
+    CHECK(ps3_menu_add("display", "vsync", "VSync", k_onoff, NULL, 2, "on", apply_vsync, NULL) == 1);
+    CHECK(ps3_menu_add("display", "mode", "Window", k_mode, k_mode_n, 2, "windowed", apply_mode, get_mode) == 2);
+    CHECK(ps3_menu_add("graphics", "cas", "CAS sharpening", k_sharp, NULL, 5, "off", NULL, NULL) == 3);
+    CHECK(ps3_menu_add("display", "vsync", "again", k_onoff, NULL, 2, "on", NULL, NULL) == -1);   /* already in */
+    CHECK(ps3_menu_add("display", "x", "bad", k_onoff, NULL, 0, "on", NULL, NULL) == -1);
+    CHECK(ps3_menu_key(0x70, 0) == 0);   /* F1: no renderer, no hotkey */
+    ps3_menu_drawn();
+    CHECK(ps3_menu_key(0x70, 0) == 0);   /* no hotkey yet */
+    ps3_menu_set_hotkey(0x70);
+    CHECK(!ps3_menu_active() && ps3_menu_state() == 0);
+    CHECK(ps3_menu_key(0x41, 0) == 0);   /* A: the game's */
+
+    CHECK(ps3_menu_key(0x70, 0) == 1);
+    CHECK(ps3_menu_active() && ps3_menu_state() != 0);
+    CHECK(ps3_menu_add("display", "late", "Late", k_onoff, NULL, 2, "on", NULL, NULL) == -1);   /* opened: no more */
+    PS3MenuView v;
+    CHECK(ps3_menu_view(&v));
+    /* live first, under their heading, then the rest */
+    CHECK(v.nrows == 6);
+    CHECK(v.row[0].heading && !strcmp(v.row[0].label, "Applies now"));
+    CHECK(!strcmp(v.row[1].label, "VSync") && !strcmp(v.row[1].value, "on") && v.row[1].live);
+    CHECK(!strcmp(v.row[2].label, "Window") && !strcmp(v.row[2].value, "Windowed"));
+    CHECK(v.row[3].heading && !strcmp(v.row[3].label, "Applies on next start"));
+    CHECK(!strcmp(v.row[4].value, "1440p") && !v.row[4].live);   /* from the file, its comment aside */
+    CHECK(!strcmp(v.row[5].value, "low"));                       /* not in the file: the runtime's */
+    CHECK(v.cursor == 1 && strstr(v.note, "Changes"));
+
+    /* every key is the menu's while it is open */
+    CHECK(ps3_menu_key(0x7A, 0) == 1);   /* F11 */
+    CHECK(ps3_menu_key(0x41, 0) == 1);
+
+    /* a live one: applied at once */
+    const unsigned st = ps3_menu_state();
+    CHECK(ps3_menu_key(0x27, 0) == 1);   /* Right */
+    CHECK(s_applies == 1 && !strcmp(s_applied, "off"));
+    CHECK(ps3_menu_state() != st);
+    CHECK(ps3_menu_view(&v) && !strcmp(v.row[1].value, "off") && v.row[1].changed);
+    CHECK(ps3_menu_key(0x27, 1) == 1);   /* held: auto-repeat changes it again */
+    CHECK(s_applies == 2 && !strcmp(s_applied, "on"));
+    CHECK(ps3_menu_key(0x20, 0) == 1);   /* Space: as Right */
+    CHECK(s_applies == 3 && !strcmp(s_applied, "off"));
+
+    /* the cursor moves over the items, past the headings, and wraps */
+    CHECK(ps3_menu_key(0x28, 0) == 1);   /* Down: Window */
+    CHECK(ps3_menu_key(0x25, 0) == 1);   /* Left: borderless */
+    CHECK(!strcmp(s_mode_now, "borderless"));
+    CHECK(ps3_menu_key(0x28, 0) == 1);   /* Down: Internal resolution */
+    CHECK(ps3_menu_view(&v) && v.cursor == 4 && strstr(v.note, "next start"));
+    CHECK(ps3_menu_key(0x25, 0) == 1);   /* Left: 1080p, only to be written */
+    CHECK(ps3_menu_view(&v) && !strcmp(v.row[4].value, "1080p") && v.row[4].changed);
+    CHECK(ps3_menu_key(0x26, 0) == 1 && ps3_menu_key(0x26, 0) == 1 && ps3_menu_key(0x26, 0) == 1);   /* Up x3 */
+    CHECK(ps3_menu_view(&v) && v.cursor == 5);   /* wrapped to the last */
+
+    /* closing writes the file, its other lines kept */
+    CHECK(ps3_menu_key(0x1B, 0) == 1);   /* Esc */
+    CHECK(ps3_menu_state() == 0 && !ps3_menu_view(&v));
+    char* t = slurp(s_path);
+    char val[64];
+    CHECK(strstr(t, "; kept\n[graphics]\nrender_scale = 1.5 ; mine\n"));
+    CHECK(ps3_menu_ini_get(t, "display", "vsync", val, sizeof val) && !strcmp(val, "off"));
+    CHECK(ps3_menu_ini_get(t, "display", "mode", val, sizeof val) && !strcmp(val, "borderless"));
+    CHECK(!ps3_menu_ini_get(t, "graphics", "cas", val, sizeof val));   /* not changed: not written */
+    free(t);
+    CHECK(ps3_menu_key(0x1B, 1) == 1);   /* Esc still held: its repeat is not the window's (Esc may quit) */
+    CHECK(ps3_menu_key(0x1B, 1) == 1);
+    CHECK(ps3_menu_key(0x1B, 0) == 0);   /* a new press is */
+    CHECK(ps3_menu_key(0x70, 1) == 1 && ps3_menu_state() == 0);   /* the hotkey held from before: does not open */
+
+    /* the pad: the title gets nothing until all is let go after the close */
+    CHECK(ps3_menu_active());   /* holding */
+    pad(BTN_CROSS);
+    CHECK(ps3_menu_active());
+    pad(0);
+    CHECK(!ps3_menu_active());
+
+    /* the pad works the open menu: held as it opened is no press; the D-pad and the stick move and change */
+    s_mode_now = "windowed";   /* F11 meanwhile: the menu shows what is in use */
+    CHECK(ps3_menu_key(0x70, 0) == 1);
+    CHECK(ps3_menu_view(&v) && !strcmp(v.row[2].value, "Windowed") && v.cursor == 5);
+    pad(BTN_CROSS);              /* held from before */
+    CHECK(ps3_menu_state() != 0);
+    pad(0);
+    pad(BTN_UP);                 /* cursor: Internal resolution */
+    pad(0);
+    ps3_menu_pad(0, 0, 128);     /* the stick left: 720p */
+    ps3_menu_pad(0, 0, 128);     /* held: once */
+    ps3_menu_pad(0, 128, 128);
+    CHECK(ps3_menu_view(&v) && v.cursor == 4 && !strcmp(v.row[4].value, "720p"));
+    ps3_menu_pad(0, 128, 0);     /* the stick up: Window */
+    ps3_menu_pad(0, 128, 128);
+    pad(BTN_RIGHT);              /* borderless, applied */
+    CHECK(!strcmp(s_mode_now, "borderless"));
+    pad(0);
+    pad(BTN_CIRCLE);             /* closes */
+    CHECK(ps3_menu_state() == 0 && ps3_menu_active());
+    t = slurp(s_path);
+    CHECK(ps3_menu_ini_get(t, "graphics", "render_scale", val, sizeof val) && !strcmp(val, "1"));
+    free(t);
+    /* held past the limit: the title gets it back anyway */
+    s_hold_since = now_ms() - HOLD_MAX_MS - 1;
+    pad(BTN_CIRCLE);
+    CHECK(!ps3_menu_active());
+
+    /* the hotkey closes it too; nothing changed, the file is left as it is */
+    t = slurp(s_path);
+    CHECK(ps3_menu_key(0x70, 0) == 1 && ps3_menu_key(0x70, 0) == 1 && ps3_menu_state() == 0);
+    char* t2 = slurp(s_path);
+    CHECK(!strcmp(t, t2));
+    free(t);
+    free(t2);
+
+    /* a file that cannot be written: the change stays, for the next close */
+    char keep[512];
+    snprintf(keep, sizeof keep, "%s", s_path);
+    snprintf(s_path, sizeof s_path, "/nonexistent-dir/x.ini");
+    pad(0);
+    CHECK(ps3_menu_key(0x70, 0) == 1 && ps3_menu_key(0x27, 0) == 1);   /* Window: windowed */
+    CHECK(ps3_menu_key(0x0D, 0) == 1);   /* Enter closes */
+    CHECK(s_it[2].dirty);
+    snprintf(s_path, sizeof s_path, "%s", keep);
+    pad(0);
+    CHECK(ps3_menu_key(0x70, 0) == 1 && ps3_menu_key(0x08, 0) == 1);   /* Backspace closes: written now */
+    CHECK(!s_it[2].dirty);
+    t = slurp(s_path);
+    CHECK(ps3_menu_ini_get(t, "display", "mode", val, sizeof val) && !strcmp(val, "windowed"));
+    free(t);
+    remove(s_path);
+}
+
+int main(void)
+{
+    test_pure();
+    test_menu();
+    if (failures) {
+        fprintf(stderr, "test_sys_menu: %u failure(s)\n", failures);
+        return 1;
+    }
+    printf("test_sys_menu: ok\n");
+    return 0;
+}

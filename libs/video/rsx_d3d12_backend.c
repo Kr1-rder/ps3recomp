@@ -26,6 +26,7 @@
 #include "ps3emu/thread_name.h"
 #include "rsx_d3d12_backend.h"
 #include "../system/sys_dialog.h"   /* the system's questions, drawn in the overlay */
+#include "../system/sys_menu.h"     /* the port's settings menu, drawn there too */
 #include "rsx_present_policy.h"
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
@@ -3711,6 +3712,8 @@ static void d3d12_quit_asked(void)
     else s_d3d.window_closed = 1;
 }
 
+#define WM_MENU_MODE (WM_APP + 0x4D)   /* the settings menu's window mode: wParam 1 borderless, 0 windowed */
+
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -3744,8 +3747,13 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         break;   /* Alt+F4 and the rest: the default */
+    case WM_MENU_MODE:   /* the settings menu's Window row (menu_mode): borderless or windowed, on this thread */
+        if ((wp != 0) != (s_borderless != 0)) d3d12_set_borderless(hwnd, wp != 0);
+        return 0;
     case WM_KEYDOWN:
         if (ps3_sysdlg_key((int)wp)) return 0;   /* a system question up takes Enter, Esc and the arrows */
+        /* the settings menu: its key opens it, and while it is up every key is its own (Esc closes it, not the game) */
+        if (ps3_menu_key((int)wp, (lp & (1 << 30)) != 0)) return 0;
         if (wp == VK_F11) {
             if (!(lp & (1 << 30))) {
                 d3d12_set_borderless(hwnd, !s_borderless);
@@ -3859,16 +3867,20 @@ static HWND create_window(u32 width, u32 height, const char* title)
  * -----------------------------------------------------------------------*/
 
 /* display.vsync off (D3D12_VSYNC=0): present without waiting for the vblank,
- * for measuring a title past the display's rate. Read once. */
+ * for measuring a title past the display's rate. Read once, before the swap chain
+ * is made (it allows tearing only when VSync starts off); the settings menu changes
+ * it while the game runs, which changes only Present's sync interval. */
+static volatile LONG s_vsync_off = -1;
 static int d3d12_vsync_off(void)
 {
-    static int off = -1;
-    if (off < 0) off = !ps3_settings_bool("display", "vsync", "D3D12_VSYNC", 1);
-    return off;
+    if (s_vsync_off < 0) s_vsync_off = !ps3_settings_bool("display", "vsync", "D3D12_VSYNC", 1);
+    return (int)s_vsync_off;
 }
 
 static int pp_init(void);
 static void ov_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd);
+static void ovs_start(void);
+static void menu_register(void);
 static int aa_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd);
 
 /* display.hdr = on (D3D12_HDR): HDR10 output where Windows has HDR on for the window's display. The swap chain becomes
@@ -5510,6 +5522,7 @@ static int pp_init(void)
     }
     vsb->lpVtbl->Release(vsb);
     ov_init(pd);
+    if (!s_d3d.ov_pso) printf("[D3D12] no overlay: the settings menu (system.menu_key) is off too%c", 10);
     /* graphics.antialiasing = off (the default) | smaa */
     {
         const char* aa = ps3_settings_str("graphics", "antialiasing", NULL, "off");
@@ -5703,15 +5716,17 @@ static OvTrophy* ovt_current(ULONGLONG now)
 }
 
 /* display.show_fps: 0 off, 1 the title bar (the default), 2 overlay (the neon panel), 3 stats (the
- * stats panel, for diagnosis: the loads, memory, the GPU's and the CPU's names). Read once. */
+ * stats panel, for diagnosis: the loads, memory, the GPU's and the CPU's names). Read once; the settings menu
+ * changes it while the game runs (menu_show_fps), after starting the panel's threads (ovs_start). */
+static volatile LONG s_show_fps = -1;
+static int show_fps_of(const char* s)
+{
+    return ps3_settings_ieq(s, "off") ? 0 : ps3_settings_ieq(s, "overlay") ? 2 : ps3_settings_ieq(s, "stats") ? 3 : 1;
+}
 static int d3d12_show_fps(void)
 {
-    static int v = -1;
-    if (v < 0) {
-        const char* s = ps3_settings_str("display", "show_fps", NULL, "title");
-        v = ps3_settings_ieq(s, "off") ? 0 : ps3_settings_ieq(s, "overlay") ? 2 : ps3_settings_ieq(s, "stats") ? 3 : 1;
-    }
-    return v;
+    if (s_show_fps < 0) s_show_fps = show_fps_of(ps3_settings_str("display", "show_fps", NULL, "title"));
+    return (int)s_show_fps;
 }
 
 /* The stats panel (display.show_fps = overlay), top right: how busy the GPU, the CPU and the guest's
@@ -6507,6 +6522,7 @@ static DWORD WINAPI ovs_painter(LPVOID arg)
     (void)arg;
     for (;;) {
         Sleep(100);
+        if (!ovs_on()) continue;   /* switched off in the settings menu */
         if (ovs_stats_on()) {
             const LONG font = InterlockedCompareExchange(&s_ovs_font, 0, 0);
             if (font) ov_render_panel((u32)font);
@@ -6518,12 +6534,12 @@ static DWORD WINAPI ovs_painter(LPVOID arg)
 }
 
 /* The overlay's items over the back buffer at rtv, after the scaling pass. */
-/* display.shader_hint (on by default): the shader build indicator. Read once. */
+/* display.shader_hint (on by default): the shader build indicator. Read once; the settings menu changes it. */
+static volatile LONG s_ovi_on = -1;
 static int ovi_on(void)
 {
-    static int v = -1;
-    if (v < 0) v = ps3_settings_bool("display", "shader_hint", "D3D12_SHADER_HINT", 1);
-    return v;
+    if (s_ovi_on < 0) s_ovi_on = ps3_settings_bool("display", "shader_hint", "D3D12_SHADER_HINT", 1);
+    return (int)s_ovi_on;
 }
 
 static float ovi_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
@@ -7019,6 +7035,153 @@ static void ovd_render(const PS3SysDialog* d, u32 font_px, u32* pw, u32* ph)
     *ph = (u32)H;
 }
 
+/* The settings menu (sys_menu.h) into s_ovd_img, the system question's band (the two are never drawn together: a
+ * question up has the screen and the keys first), its size in *pw, *ph: the box and heading as a question's; the
+ * rows, as many as the band holds, scrolled to keep the cursor in view, a bar at the right when they do not all fit;
+ * the headings in gold; the cursor's row lit, its value between < and >; under the rows a line about the setting
+ * under the cursor and the keys. Drawn only when what it shows changes. */
+static void ovm_render(const PS3MenuView* m, u32 font_px, u32* pw, u32* ph)
+{
+    static HDC dc;
+    static u32* bits;
+    static HFONT f_head, f_text, f_bold, f_small;
+    static int font_u, first;
+    static int failed;
+    *pw = *ph = 0;
+    if (failed) return;
+    if (!dc) {
+        BITMAPINFO bi;
+        memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = OV_W;
+        bi.bmiHeader.biHeight = -OVD_H;   /* top-down */
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        dc = CreateCompatibleDC(NULL);
+        HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&bits, NULL, 0) : NULL;
+        if (!bmp || !bits) {
+            printf("[D3D12] settings menu: no bitmap to draw it in; it stays closed%c", 10);
+            if (dc) DeleteDC(dc);
+            dc = NULL;
+            failed = 1;
+            return;
+        }
+        SelectObject(dc, bmp);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+    }
+    int u = (int)(font_px * 3 / 4);   /* as a question's (20 at 1080 lines), but at most 22: the band is 640 wide */
+    if (u < 10) u = 10;
+    if (u > 22) u = 22;
+    if (font_u != u) {
+        HFONT* f[4] = { &f_head, &f_text, &f_bold, &f_small };
+        const int size[4] = { u * 23 / 20, u * 19 / 20, u * 19 / 20, u * 4 / 5 };
+        const int weight[4] = { FW_SEMIBOLD, FW_NORMAL, FW_SEMIBOLD, FW_NORMAL };
+        for (int i = 0; i < 4; i++) {
+            if (*f[i]) DeleteObject(*f[i]);
+            *f[i] = CreateFontW(-size[i], 0, 0, 0, weight[i], FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        }
+        font_u = u;
+    }
+    int W = u * 30;
+    if (W > OV_W - 2 * OVD_DIM) W = OV_W - 2 * OVD_DIM;
+    const int pad = u, row_h = u * 13 / 10, head_y = pad, rule_y = head_y + u * 3 / 2;
+    const int list_y = rule_y + u / 2, line_h = u * 6 / 5;
+    const int foot_h = u / 2 + 2 * line_h + pad;   /* the note, the keys, the margin */
+    int vis = (OVD_H - 2 * OVD_DIM - list_y - foot_h) / row_h;
+    if (vis < 3) return;   /* the band cannot hold it at this size */
+    if (vis > m->nrows) vis = m->nrows;
+    first = ps3_menu_first_row(m->nrows, m->cursor, vis, first);
+    const int scroll = m->nrows > vis;
+    const int list_h = vis * row_h, note_y = list_y + list_h + u / 2, hint_y = note_y + line_h;
+    const int H = hint_y + line_h + pad;
+    const int bar_w = scroll ? u / 4 + 2 : 0, x_end = W - pad - (scroll ? bar_w + u / 2 : 0);
+    const int val_l = x_end - W * 45 / 100;   /* the values' column: right-aligned, the right 45% */
+
+    memset(bits, 0, (size_t)OV_W * OVD_H * 4);
+    wchar_t w[160];
+    RECT rc;
+    const UINT one = DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_VCENTER;
+#define OVM_TEXT(font, str, l, t, r, b, fl)                                                       \
+    do {                                                                                          \
+        if (!MultiByteToWideChar(CP_UTF8, 0, (str), -1, w, 160)) w[0] = 0;                        \
+        SetRect(&rc, (l), (t), (r), (b));                                                         \
+        SelectObject(dc, (font));                                                                 \
+        DrawTextW(dc, w, -1, &rc, (fl));                                                          \
+    } while (0)
+    OVM_TEXT(f_head, m->title, pad, head_y, W - pad, rule_y, one | DT_LEFT);
+    for (int i = 0; i < vis; i++) {
+        const PS3MenuRow* r = &m->row[first + i];
+        const int y = list_y + i * row_h;
+        if (r->heading) {
+            OVM_TEXT(f_small, r->label, pad, y, x_end, y + row_h, one | DT_LEFT | DT_BOTTOM);
+            continue;
+        }
+        char val[96];
+        snprintf(val, sizeof val, "%s%s%s%s", first + i == m->cursor ? "<  " : "", r->value,
+                 r->changed && !r->live ? "  (next start)" : "", first + i == m->cursor ? "  >" : "");
+        OVM_TEXT(first + i == m->cursor ? f_bold : f_text, r->label, pad + u / 2, y, val_l - u / 2, y + row_h,
+                 one | DT_LEFT);
+        OVM_TEXT(first + i == m->cursor ? f_bold : f_text, val, val_l, y, x_end - u / 2, y + row_h, one | DT_RIGHT);
+    }
+    OVM_TEXT(f_small, m->note, pad, note_y, W - pad, note_y + line_h, one | DT_LEFT);
+    OVM_TEXT(f_small, m->hint, pad, hint_y, W - pad, hint_y + line_h, one | DT_LEFT);
+#undef OVM_TEXT
+    GdiFlush();
+
+    const float rad = (float)u * 0.6f, crad = (float)row_h * 0.3f;
+    const int cur_i = m->cursor - first;   /* the cursor's row on screen, if it is */
+    for (int y = 0; y < OVD_H; y++) {
+        for (int x = 0; x < OV_W; x++) {
+            unsigned char* o = s_ovd_img + ((size_t)y * OV_W + x) * 4;
+            if (x >= OV_W - OVD_DIM && y >= OVD_H - OVD_DIM) {   /* the dimming block, as a question's */
+                o[0] = o[1] = o[2] = 0;
+                o[3] = 140;
+                continue;
+            }
+            if (x >= W || y >= H) { o[0] = o[1] = o[2] = o[3] = 0; continue; }
+            const float px = (float)x + 0.5f, py = (float)y + 0.5f;
+            float p[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const float box = ovd_box(px, py, 0.0f, 0.0f, (float)W, (float)H, rad);
+            ovd_over(p, 0.07f, 0.07f, 0.09f, 0.94f * box);
+            const float edge = box - ovd_box(px, py, 1.5f, 1.5f, (float)W - 1.5f, (float)H - 1.5f, rad - 1.5f);
+            ovd_over(p, 1.0f, 1.0f, 1.0f, 0.22f * ovi_clamp01(edge));
+            if (y == rule_y && x >= pad && x < W - pad) ovd_over(p, 1.0f, 1.0f, 1.0f, 0.2f);
+            const int ri = y >= list_y && y < list_y + list_h ? (y - list_y) / row_h : -1;
+            const PS3MenuRow* r = ri >= 0 ? &m->row[first + ri] : NULL;
+            float lit = 0.0f;
+            if (ri >= 0 && ri == cur_i) {
+                const float y0 = (float)(list_y + ri * row_h) + 1.0f;
+                lit = ovd_box(px, py, (float)pad * 0.5f, y0, (float)x_end, y0 + (float)row_h - 2.0f, crad);
+                ovd_over(p, 0.94f, 0.94f, 0.94f, lit);
+            }
+            if (scroll && x >= W - pad - bar_w && x < W - pad && y >= list_y && y < list_y + list_h) {
+                const int t0 = list_y + list_h * first / m->nrows, t1 = list_y + list_h * (first + vis) / m->nrows;
+                ovd_over(p, 1.0f, 1.0f, 1.0f, y >= t0 && y < t1 ? 0.55f : 0.12f);
+            }
+            const u32 t = bits[(size_t)y * OV_W + x];
+            u32 cov = t & 0xFF;
+            if (((t >> 8) & 0xFF) > cov) cov = (t >> 8) & 0xFF;
+            if (((t >> 16) & 0xFF) > cov) cov = (t >> 16) & 0xFF;
+            if (cov) {
+                float cr = 0.97f, cg = 0.97f, cb = 0.97f;
+                if (y < rule_y || (r && r->heading)) { cr = 0.96f; cg = 0.80f; cb = 0.45f; }   /* gold */
+                else if (y >= note_y) { cr = cg = cb = 0.75f; }                                /* the foot */
+                else if (r && !r->live) { cr = cg = cb = 0.86f; }                              /* next start */
+                if (lit > 0.5f) { cr = cg = cb = 0.08f; }                                      /* on the lit row */
+                ovd_over(p, cr, cg, cb, (float)cov / 255.0f * box);
+            }
+            o[0] = (unsigned char)(ovi_clamp01(p[0]) * 255.0f + 0.5f);
+            o[1] = (unsigned char)(ovi_clamp01(p[1]) * 255.0f + 0.5f);
+            o[2] = (unsigned char)(ovi_clamp01(p[2]) * 255.0f + 0.5f);
+            o[3] = (unsigned char)(ovi_clamp01(p[3]) * 255.0f + 0.5f);
+        }
+    }
+    *pw = (u32)W;
+    *ph = (u32)H;
+}
+
 static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
 {
     if (!s_d3d.ov_pso) return;
@@ -7050,7 +7213,8 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     const int ind = ovi_on() && GetTickCount64() < ovi_until && ovi_text[0];
     const OvTrophy* tro = ovt_current(GetTickCount64());
     const unsigned dlg = ps3_sysdlg_state();   /* a system question up: nonzero, and changes as it does */
-    if (!panel && !item[1] && !ind && !tro && !dlg) return;
+    const unsigned menu = dlg ? 0u : ps3_menu_state();   /* the settings menu, the same way; a question first */
+    if (!panel && !item[1] && !ind && !tro && !dlg && !menu) return;
 
     /* Text the window's height can read: the message 1/40 of it (14 to 40
      * pixels), the panel 1/60 (12 to 28). */
@@ -7095,14 +7259,37 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     static PS3SysDialog s_dlg_view;
     static unsigned dlg_shown;
     static u32 dlg_px, dw, dh;
+    /* The settings menu: drawn into the same band when it changes; whichever of the two drew last, the other draws
+     * again when it next shows. */
+    static PS3MenuView s_menu_view;
+    static unsigned menu_shown;
+    static u32 menu_px, mw, mh;
     if (dlg) {
         if (dlg != dlg_shown || dlg_px != font_px) {
             if (ps3_sysdlg_view(&s_dlg_view)) ovd_render(&s_dlg_view, font_px, &dw, &dh);
             dlg_shown = dlg;
             dlg_px = font_px;
+            menu_shown = 0;
+        }
+        memcpy(s_d3d.ov_up_ptr[fi] + (size_t)OVD_Y0 * OV_W * 4, s_ovd_img, sizeof s_ovd_img);
+    } else if (menu) {
+        if (menu != menu_shown || menu_px != font_px) {
+            mw = mh = 0;
+            if (ps3_menu_view(&s_menu_view)) {
+                ovm_render(&s_menu_view, font_px, &mw, &mh);
+                if (!mw || !mh) {   /* it cannot be drawn: not left open unseen with the keys taken */
+                    printf("[D3D12] settings menu: cannot be drawn; closed, and its key does nothing now%c", 10);
+                    ps3_menu_set_hotkey(0);
+                    ps3_menu_close();
+                }
+            }
+            menu_shown = menu;
+            menu_px = font_px;
+            dlg_shown = 0;
         }
         memcpy(s_d3d.ov_up_ptr[fi] + (size_t)OVD_Y0 * OV_W * 4, s_ovd_img, sizeof s_ovd_img);
     }
+    const int band = dlg || menu;   /* the question's band is up, for either */
     int whole = 0;
     if (panel_due || font_px != shown_px || strcmp(shown[0], item[0] ? item[0] : "") ||
         strcmp(shown[1], item[1] ? item[1] : "")) {
@@ -7132,11 +7319,11 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
         pp_barrier(s_d3d.ov_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         s_d3d.ov_tex_ready = 1;
     }
-    if (!whole && ((ind && ih) || (tro && th) || dlg)) {
+    if (!whole && ((ind && ih) || (tro && th) || band)) {
         /* only the bands that change every frame they show: the indicator's, the trophy's under it, the
          * question's under that */
         const u32 y0 = ind && ih ? OV_ROWS_H + OVS_H : tro && th ? OV_ROWS_H + OVS_H + OVI_H : OVD_Y0;
-        const u32 y1 = dlg ? OV_H : tro && th ? OVD_Y0 : OV_ROWS_H + OVS_H + OVI_H;
+        const u32 y1 = band ? OV_H : tro && th ? OVD_Y0 : OV_ROWS_H + OVS_H + OVI_H;
         ov_upload_rows(fi, y0, y1);
     }
 
@@ -7201,20 +7388,21 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
         cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, c, 0);
         cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
     }
-    if (dlg && dw && dh) {
-        /* over everything: the window dimmed (the band's corner block stretched over it), the question in the
-         * middle, a texel to a pixel */
+    const u32 bdw = dlg ? dw : menu ? mw : 0, bdh = dlg ? dh : menu ? mh : 0;
+    if (band && bdw && bdh) {
+        /* over everything: the window dimmed (the band's corner block stretched over it), the question (or the
+         * settings menu) in the middle, a texel to a pixel */
         const float y0 = (float)OVD_Y0;
         const float du = ((float)OV_W - (float)OVD_DIM * 0.5f) / (float)OV_W;
         const float dv = (y0 + (float)OVD_H - (float)OVD_DIM * 0.5f) / (float)OV_H;
         const float dim[16] = { -1.0f, 1.0f, 1.0f, -1.0f, du, dv, du, dv };
         cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, dim, 0);
         cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
-        const float x = floorf((bw - (float)dw) * 0.5f), y = floorf((bh - (float)dh) * 0.5f);
+        const float x = floorf((bw - (float)bdw) * 0.5f), y = floorf((bh - (float)bdh) * 0.5f);
         const float c[16] = {
             x / bw * 2.0f - 1.0f, 1.0f - y / bh * 2.0f,
-            (x + (float)dw) / bw * 2.0f - 1.0f, 1.0f - (y + (float)dh) / bh * 2.0f,
-            0.0f, y0 / (float)OV_H, (float)dw / (float)OV_W, (y0 + (float)dh) / (float)OV_H };
+            (x + (float)bdw) / bw * 2.0f - 1.0f, 1.0f - (y + (float)bdh) / bh * 2.0f,
+            0.0f, y0 / (float)OV_H, (float)bdw / (float)OV_W, (y0 + (float)bdh) / (float)OV_H };
         cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, c, 0);
         cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
     }
@@ -7288,24 +7476,35 @@ static void ov_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd)
     if (s_d3d.ov_pso) {
         ps3_sysdlg_drawn();   /* the system's questions have somewhere to show */
         ps3_sysdlg_set_quit(d3d12_quit_asked);   /* and Select and Start held can close the game */
+        menu_register();      /* and the port's settings menu */
     }
-    static int started;
-    if (s_d3d.ov_pso && ovs_on() && !started) {
-        started = 1;
-        InitializeCriticalSection(&s_ovs_lock);
-        typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
-        const set_desc_fn set_desc = (set_desc_fn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"),
-                                                                        "SetThreadDescription");
-        const struct { LPTHREAD_START_ROUTINE fn; const wchar_t* name; } th[2] = {
-            { ovs_painter, L"overlay panel" }, { ovs_sampler, L"overlay stats" } };
-        for (int i = 0; i < 2; i++) {   /* the loads, for either panel */
-            HANDLE h = CreateThread(NULL, 0, th[i].fn, NULL, 0, NULL);
-            if (!h) continue;
-            if (set_desc) set_desc(h, th[i].name);
-            SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
-            CloseHandle(h);
-        }
+    if (s_d3d.ov_pso && ovs_on()) ovs_start();
+}
+
+/* The frame rate panels' lock and threads, once: at start when display.show_fps asks for a panel, or when the
+ * settings menu switches one on. Whoever comes second waits until the first is done, so the lock is ready before
+ * any panel is drawn. */
+static void ovs_start(void)
+{
+    static volatile LONG state;   /* 0 not yet, 1 starting, 2 started */
+    if (InterlockedCompareExchange(&state, 1, 0) != 0) {
+        while (InterlockedCompareExchange(&state, 2, 2) != 2) Sleep(0);
+        return;
     }
+    InitializeCriticalSection(&s_ovs_lock);
+    typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
+    const set_desc_fn set_desc = (set_desc_fn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                                    "SetThreadDescription");
+    const struct { LPTHREAD_START_ROUTINE fn; const wchar_t* name; } th[2] = {
+        { ovs_painter, L"overlay panel" }, { ovs_sampler, L"overlay stats" } };
+    for (int i = 0; i < 2; i++) {   /* the loads, for either panel */
+        HANDLE h = CreateThread(NULL, 0, th[i].fn, NULL, 0, NULL);
+        if (!h) continue;
+        if (set_desc) set_desc(h, th[i].name);
+        SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(h);
+    }
+    InterlockedExchange(&state, 2);
 }
 
 /* SMAA 1x (graphics.antialiasing = smaa; rsx_smaa.c): its targets, the
@@ -7852,6 +8051,80 @@ static void post_settings(void)
         if (ps3_settings_ieq(c, k[i].name)) s_cas = k[i].v;
     if (s_deband || s_cas > 0.0f)
         printf("[D3D12] last pass: deband %s, CAS %s%c", s_deband ? "on" : "off", c ? c : "off", 10);
+}
+
+/* --- the settings menu's live settings (sys_menu.h) ------------------------------------------------------------------
+ * What the renderer can change while the game runs, each read where it is used every frame: VSync (Present's sync
+ * interval; tearing only where VSync started off), the frame rate display (the panel's threads started first), the
+ * shader build indicator, CAS and debanding (the last pass's constants; its pipeline is made on its first use), and
+ * the window mode (posted to the window's thread, as F11). Called on the window's thread or a pad reader's: each only
+ * stores a value. Everything else the menu shows is the port's, for the next start. */
+static const char* const k_menu_onoff[] = { "off", "on" };
+static const char* const k_menu_mode[] = { "windowed", "borderless" };
+static const char* const k_menu_mode_n[] = { "Windowed", "Borderless fullscreen" };
+static const char* const k_menu_fps[] = { "off", "title", "overlay" };
+static const char* const k_menu_fps_n[] = { "Off", "Title bar", "On screen" };
+static const char* const k_menu_cas[] = { "off", "low", "medium", "high", "max" };
+static const char* const k_menu_cas_n[] = { "Off", "Low", "Medium", "High", "Max" };
+static const float k_menu_cas_v[] = { 0.0f, 0.2f, 0.4f, 0.6f, 1.0f };
+
+static void menu_vsync(const char* v) { InterlockedExchange(&s_vsync_off, ps3_settings_ieq(v, "off") ? 1 : 0); }
+static const char* menu_vsync_get(void) { return d3d12_vsync_off() ? "off" : "on"; }
+static void menu_show_fps(const char* v)
+{
+    const int n = show_fps_of(v);
+    if (n >= 2) ovs_start();   /* the panel's lock and threads before the panel is drawn */
+    InterlockedExchange(&s_show_fps, n);
+}
+static const char* menu_show_fps_get(void)
+{
+    static const char* const k[4] = { "off", "title", "overlay", "stats" };
+    return k[d3d12_show_fps() & 3];
+}
+static void menu_shader_hint(const char* v) { InterlockedExchange(&s_ovi_on, ps3_settings_ieq(v, "on") ? 1 : 0); }
+static const char* menu_shader_hint_get(void) { return ovi_on() ? "on" : "off"; }
+static void menu_cas(const char* v)
+{
+    for (int i = 0; i < 5; i++)
+        if (ps3_settings_ieq(v, k_menu_cas[i])) s_cas = k_menu_cas_v[i];
+}
+static const char* menu_cas_get(void)
+{
+    for (int i = 0; i < 5; i++)
+        if (s_cas == k_menu_cas_v[i]) return k_menu_cas[i];
+    return NULL;
+}
+static void menu_deband(const char* v) { s_deband = ps3_settings_ieq(v, "on"); }
+static const char* menu_deband_get(void) { return s_deband ? "on" : "off"; }
+static void menu_mode(const char* v)
+{
+    if (s_d3d.hwnd) PostMessageW(s_d3d.hwnd, WM_MENU_MODE, ps3_settings_ieq(v, "borderless") ? 1 : 0, 0);
+}
+static const char* menu_mode_get(void) { return s_borderless ? "borderless" : "windowed"; }
+
+extern int ps3_pad_key_vk(const char* name);   /* libs/input/cellPad.c: a key by its [keyboard] name */
+
+/* The live settings into the menu, and its key: system.menu_key (F1 unless the port's defaults or the file say
+ * otherwise; off, none or a name cellPad does not know: no menu). Once the overlay can draw. */
+static void menu_register(void)
+{
+    const char* k = ps3_settings_str("system", "menu_key", NULL, "F1");
+    const int vk = k && *k && !ps3_settings_ieq(k, "off") && !ps3_settings_ieq(k, "none") ? ps3_pad_key_vk(k) : 0;
+    if (!vk) {
+        printf("[D3D12] settings menu: off (system.menu_key = %s)%c", k ? k : "", 10);
+        return;
+    }
+    ps3_menu_add("display", "mode", "Window", k_menu_mode, k_menu_mode_n, 2, "windowed", menu_mode, menu_mode_get);
+    ps3_menu_add("display", "vsync", "VSync", k_menu_onoff, NULL, 2, "on", menu_vsync, menu_vsync_get);
+    ps3_menu_add("display", "show_fps", "Frame rate display", k_menu_fps, k_menu_fps_n, 3, "title", menu_show_fps,
+                 menu_show_fps_get);
+    ps3_menu_add("display", "shader_hint", "Shader build indicator", k_menu_onoff, NULL, 2, "on", menu_shader_hint,
+                 menu_shader_hint_get);
+    ps3_menu_add("graphics", "cas", "CAS sharpening", k_menu_cas, k_menu_cas_n, 5, "off", menu_cas, menu_cas_get);
+    ps3_menu_add("graphics", "deband", "Debanding", k_menu_onoff, NULL, 2, "off", menu_deband, menu_deband_get);
+    ps3_menu_set_hotkey(vk);
+    ps3_menu_drawn();
+    printf("[D3D12] settings menu: %s opens it%c", k, 10);
 }
 
 static int pf_init(void)
@@ -16637,8 +16910,9 @@ static int gts_on(void)
 {
     static int v = -1;
     if (v >= 0) return v;
+    if (!(rsx_census_secs() || ovs_on())) return 0;   /* not remembered: the settings menu may switch the panel on */
     v = 0;
-    if (!(rsx_census_secs() || ovs_on()) || !s_d3d.device || !s_d3d.cmd_queue) return v;
+    if (!s_d3d.device || !s_d3d.cmd_queue) return v;
     D3D12_QUERY_HEAP_DESC qd;
     memset(&qd, 0, sizeof qd);
     qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
@@ -19461,13 +19735,19 @@ skip_dump_consider: ;
         if (s_tt0 == 0) s_tt0 = tnow;
         if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
             const double fps = s_tframes * 1000.0 / (double)(tnow - s_tt0);
+            extern char g_rsx_title_base[128];
+            static int titled;   /* the title bar shows the frame rate: put back when the settings menu moves it */
             if (d3d12_show_fps() == 1) {
-                extern char g_rsx_title_base[128];
                 char tb[256];
                 snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
                          g_rsx_title_base, fps, s_dbg_last_draws, s_d3d.width, s_d3d.height);
                 SetWindowTextA(s_d3d.hwnd, tb);
-            } else if (d3d12_show_fps() == 2) {
+                titled = 1;
+            } else if (titled) {
+                SetWindowTextA(s_d3d.hwnd, g_rsx_title_base);
+                titled = 0;
+            }
+            if (d3d12_show_fps() == 2) {
                 snprintf(s_ov_fps, sizeof s_ov_fps, "%.0f FPS", fps);
             }
             s_tframes = 0;

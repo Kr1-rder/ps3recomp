@@ -11,6 +11,8 @@ static int fixture_clock_gettime(clockid_t id,struct timespec* ts)
 int ps3_sysdlg_active(void) { return 0; }
 void ps3_sysdlg_pad(uint32_t b, int lx) { (void)b; (void)lx; }
 void ps3_sysdlg_watch(uint32_t b) { (void)b; }
+int ps3_menu_active(void) { return 0; }
+void ps3_menu_pad(uint32_t b, int lx, int ly) { (void)b; (void)lx; (void)ly; }
 #undef clock_gettime
 #include <assert.h>
 #include <sys/mman.h>
