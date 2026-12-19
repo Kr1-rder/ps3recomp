@@ -7,6 +7,7 @@
  * is open, nor after it closes until what was held is let go. */
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 /* The settings file there but not readable (Windows: the launcher or a scanner holding it): the menu's reads fail when
  * the test says. */
@@ -116,7 +117,12 @@ static void pad(uint32_t b) { if (ps3_menu_active()) ps3_menu_pad(b, 128, 128); 
 
 static void test_menu(void)
 {
-    snprintf(s_path, sizeof s_path, "/tmp/test_sys_menu_%d.ini", (int)getpid());
+    /* The host's temp folder: there is no /tmp on Windows. */
+    const char* tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = getenv("TMP");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    snprintf(s_path, sizeof s_path, "%s/test_sys_menu_%d.ini", tmp, (int)getpid());
     FILE* f = fopen(s_path, "wb");
     CHECK(f != NULL);
     if (f) {
