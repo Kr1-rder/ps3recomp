@@ -143,7 +143,8 @@ static unsigned s_bufs = 2;
  * a draw binds and sets is read as the program runs, from b1. fp_tcscale[u].w: the unit's
  * view, depth comparison and its function, filter and coordinates (fp_dyn_tex_helpers);
  * fp_state (c17): x the flags (bit 0 the sRGB output; bit 11 the alpha test, bits 8-10 its
- * function, rsx_fp_apply_alpha_test_dyn, against fp_alpha.x), y the ultrawide x factor
+ * function, rsx_fp_apply_alpha_test_dyn, against fp_alpha.x; bit 12 the material's own
+ * alpha, rsx_fp_apply_kept_alpha_dyn), y the ultrawide x factor
  * (1/s_wide, for a target drawn wider, fp_alpha.w < 0), zw the AA sample grid; fp_alpha.w
  * is 1 when the render scale is off. Sign expansion and which units compare depth stay in
  * the text (variants: the comparison's path would double a fetch). The alpha test was one
@@ -11009,6 +11010,15 @@ static void fp_dyn_state(const D3D12DrawRecord* dr, float* ts)
     if (((dr->alpha_ctl >> 16) & 1u) && ((dr->alpha_ctl >> 8) & 0xFFu) < 7u &&
         !env_on("NO_ALPHATEST", &s_env_noalphatest))
         flags |= 0x800u | ((dr->alpha_ctl >> 8) & 7u) << 8;
+    /* A colour pass over a depth prepass (depth EQUAL, not written, no alpha test of its own): the prepass left out the
+     * pixels whose material alpha is 0, and the RSX's title leaves out the whole mesh when its ZPASS count was 0. Our
+     * counts come back too late for that (docs of zq_*), so where two bodies share one place the dissolved one was
+     * painted over the other: God of War: Ascension's flat yellow Kratos. RSX_KEPT_ALPHA=0: as before. */
+    else if ((dr->zs_key & 0x1Fu) == (1u | 2u << 2)) {
+        static int kept = -1;
+        if (kept < 0) { const char* e = getenv("RSX_KEPT_ALPHA"); kept = !(e && *e == '0'); }
+        if (kept) flags |= 0x1000u;
+    }
     u32 aax = 1, aay = 1;
     rsx_aa_grid(dr->rt_fmt, &aax, &aay);
     float* fs = ts + FPCB_STATE * 4;
@@ -11039,6 +11049,13 @@ static int fp_dyn_text(const u8* prog, u32 prog_max, u32 fp_ctrl, u32 dshadow, c
         static int _e = 0;
         if (PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr);
         return n;
+    }
+    /* A material's own alpha, tested when the draw asks (fp_dyn_state, bit 12). Only the texts of such materials
+     * change, and the build ahead keys on the text: FP_DYN_FORM stays, so the rest of its file is still good. */
+    if (rsx_fp_apply_kept_alpha_dyn(hlsl, (u32)cap, prog, prog_max) < 0) {
+        static int _w = 0;
+        if (PS3_LOG_FIRST(_w, 8))
+            fprintf(stderr, "[FP] fp=0x%08X: the material's alpha is not tested (no room)%c", fp_addr, 10);
     }
     /* fp_constants[] after the fixed members, as the static texts have it, and fp_state with them (c17). */
     char from[192], to[256];

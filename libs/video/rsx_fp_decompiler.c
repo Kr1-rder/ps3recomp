@@ -1851,6 +1851,67 @@ int rsx_fp_apply_alpha_test_dyn(char* hlsl, u32 out_size)
     return 1;
 }
 
+/* 1e-4 as the title's compiler writes it, a packed half (0x068E). */
+#define FP_KEPT_ALPHA_K 0x38D1C000u
+
+int rsx_fp_apply_kept_alpha_dyn(
+    char* hlsl, u32 out_size, const u8* ucode, u32 max_bytes)
+{
+    static const char head[] = "    { float4 _v = (float4)(((";
+    static const char mid[]  = ") * ((fp_constants[";
+    static const char tail[] = "]).xxxx)";
+    if (!hlsl || !ucode || out_size == 0)
+        return -1;
+
+    int added = 0;
+    u32 off = 0, k = 0;
+    while (off + 16 <= max_bytes) {
+        const u32 w0 = rsx_fp_read_word(ucode + off + 0);
+        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        off += 16;
+        const int has_k = !(w2 & FP_BRANCH) &&
+            ((((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
+             (((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
+             (((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST));
+        if (has_k && off + 16 <= max_bytes) {
+            if (rsx_fp_read_word(ucode + off) == FP_KEPT_ALPHA_K) {
+                char use[64];
+                snprintf(use, sizeof(use), "%s%u%s", mid, k, tail);
+                char* m = strstr(hlsl, use);
+                char* line = m;
+                while (line && line > hlsl && line[-1] != '\n')
+                    line--;
+                /* The factor is one register's one component: "h[0]).wwww". */
+                char* reg = line ? line + sizeof(head) - 1 : NULL;
+                const size_t rn = m && reg < m ? (size_t)(m - reg) : 0;
+                if (rn >= 10 && rn < 24 && !memcmp(line, head, sizeof(head) - 1) &&
+                    (reg[0] == 'h' || reg[0] == 'r') && reg[1] == '[' &&
+                    !memcmp(m - 7, "]).", 3) &&
+                    m[-4] == m[-3] && m[-3] == m[-2] && m[-2] == m[-1]) {
+                    char ins[128];
+                    const int n = snprintf(ins, sizeof(ins),
+                        "    if ((asuint(fp_state.x) & 0x1000u) && !(%.*s.%c > 0.0)) discard;\n",
+                        (int)(rn - 6), reg, m[-1]);
+                    const size_t len = strlen(hlsl);
+                    if (n < 0 || (size_t)n >= sizeof(ins) || len + (size_t)n + 1 > out_size)
+                        return -1;
+                    memmove(line + n, line, len - (size_t)(line - hlsl) + 1);
+                    memcpy(line, ins, (size_t)n);
+                    added++;
+                }
+            }
+            off += 16;
+        }
+        if (has_k)
+            k++;
+        if (w0 & FP_END)
+            break;
+    }
+    return added;
+}
+
 int rsx_fp_apply_alpha_test_buffered(
     char* hlsl, u32 out_size, u32 func)
 {
