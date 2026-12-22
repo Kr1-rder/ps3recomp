@@ -500,6 +500,50 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     return 0;
 }
 
+/* The other encodings of a constant vertex attribute (SET_VERTEX_DATA1F, 2F, 3F, 2S, 4UB, 4S and SCALED4S), into the
+ * vertex_data4f the 4F form writes: what they leave out is 0, 0, 0, 1, and x is a packed word's low part. As
+ * vtx_const_fold in rsx_dispatch.c, which only the draw engine reads: here they were dropped, and an attribute set by
+ * one kept 0, 0, 0, 1 or an older value. God of War: Ascension's characters take a mask from a vertex colour, and where
+ * it is 0 their skin burns pale yellow. The first use of each by each attribute is logged. RSX_VTX_CONST_PACKED=0:
+ * dropped, as before. Returns 1 when the method was one of them. */
+static int rsx_vtx_const_packed(rsx_state* state, u32 method, u32 data)
+{
+    enum { F1, F2, F3, S2, UB4, S4, SN4 };
+    u32 kind, attr, word = 0;
+    if (method >= 0x1880u && method < 0x1900u)      { kind = F2;  attr = (method - 0x1880u) >> 3; word = (method >> 2) & 1u; }
+    else if (method >= 0x1900u && method < 0x1940u) { kind = S2;  attr = (method - 0x1900u) >> 2; }
+    else if (method >= 0x1940u && method < 0x1980u) { kind = UB4; attr = (method - 0x1940u) >> 2; }
+    else if (method >= 0x1980u && method < 0x1A00u) { kind = S4;  attr = (method - 0x1980u) >> 3; word = (method >> 2) & 1u; }
+    else if (method >= 0x1500u && method < 0x1600u) { kind = F3;  attr = (method - 0x1500u) >> 4; word = (method >> 2) & 3u; }
+    else if (method >= 0x1E40u && method < 0x1E80u) { kind = F1;  attr = (method - 0x1E40u) >> 2; }
+    else if (method >= 0x0A80u && method < 0x0B00u) { kind = SN4; attr = (method - 0x0A80u) >> 3; word = (method >> 2) & 1u; }
+    else return 0;
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_VTX_CONST_PACKED"); on = !(e && e[0] == '0'); }
+    if (!on || (kind == F3 && word == 3)) return 1;
+
+    float* v = state->vertex_data4f[attr];
+    float f;
+    memcpy(&f, &data, 4);
+    const float lo = (float)(int16_t)(data & 0xFFFFu), hi = (float)(int16_t)(data >> 16);
+    switch (kind) {
+    case F1:  v[0] = f; v[1] = v[2] = 0.0f; v[3] = 1.0f; break;
+    case F2:  v[word] = f; if (!word) { v[2] = 0.0f; v[3] = 1.0f; } break;
+    case F3:  v[word] = f; if (!word) v[3] = 1.0f; break;
+    case S2:  v[0] = lo; v[1] = hi; v[2] = 0.0f; v[3] = 1.0f; break;
+    case UB4: for (int c = 0; c < 4; c++) v[c] = (float)((data >> (8 * c)) & 0xFFu) / 255.0f; break;
+    case S4:  v[word * 2] = lo; v[word * 2 + 1] = hi; break;
+    default:  v[word * 2] = lo / 32767.0f; v[word * 2 + 1] = hi / 32767.0f; break;
+    }
+    static u16 said[7];
+    if (!(said[kind] & (1u << attr))) {
+        static const char* const name[7] = { "1F", "2F", "3F", "2S", "4UB", "4S", "SCALED4S" };
+        said[kind] |= (u16)(1u << attr);
+        fprintf(stderr, "[RSX] constant vertex attribute %u set as %s (0x%08X)\n", attr, name[kind], data);
+    }
+    return 1;
+}
+
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
     if (state->draw_run_count && method != NV4097_DRAW_INDEX_ARRAY) rsx_draw_run_flush(state);
@@ -934,8 +978,8 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
      * instead; its duck shader computes (lighting * col0) * texture + spec, so a
      * zero col0 multiplies the texture away and the ducks rendered as a dim grey
      * specular term only -- present in the framebuffer, invisible on screen.
-     * SET_VERTEX_DATA2F/4UB/2S/4S are the other encodings of the same register
-     * file; add them if a title needs them. */
+     * SET_VERTEX_DATA1F/2F/3F/4UB/2S/4S are the other encodings of the same
+     * register file: rsx_vtx_const_packed, just below. */
     if (method >= 0x1C00u && method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u) {
         u32 idx  = (method - 0x1C00u) >> 4;         /* attribute */
         u32 lane = ((method - 0x1C00u) >> 2) & 3;   /* x/y/z/w   */
@@ -947,6 +991,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             fprintf(stderr, "[VDATA4F] attr=%u lane=%u = %.4f%c", idx, lane, f, 10); } }
         return 0;
     }
+    if (rsx_vtx_const_packed(state, method, data)) return 0;
 
 
     /* Registers that sit right after the 32-dword constant window. Taken as
