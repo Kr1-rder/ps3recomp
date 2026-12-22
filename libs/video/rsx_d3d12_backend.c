@@ -15332,6 +15332,26 @@ static ID3D12Resource* fb_copy(int slot)
     return s_fb[slot].res;
 }
 
+/* The key a unit's texture finds an offscreen target by; 0 (no key) for a
+ * block-compressed one, which the RSX cannot have drawn
+ * (rsx_texture_can_be_surface). The targets and depth surfaces stay in their
+ * tables after a title has let their memory go, found by offset alone. God of
+ * War: Ascension moves its streamed textures about in video memory, and one that
+ * lands on such an offset was drawn as the old surface. A cleared depth surface
+ * reads as red and green full, blue zero, which fits Kratos's skin gone flat
+ * pale yellow in the Sparta illusion's cutscene with Ares.
+ * RSX_TEX_DXT_SURFACE=1: matched by offset whatever the format, as before. */
+static int tex_can_be_surface(u32 fmt)
+{
+    static int any = -1;
+    if (any < 0) { const char* e = getenv("RSX_TEX_DXT_SURFACE"); any = e && atoi(e) != 0; }
+    return any || rsx_texture_can_be_surface(fmt);
+}
+static u32 dr_tex_rt_key(const D3D12DrawRecord* dr, int u)
+{
+    return tex_can_be_surface(dr->tex[u].fmt) ? tex_rt_key(dr->tex[u].raw, dr->tex[u].off) : 0u;
+}
+
 /* Whether a bound texture may be a depth surface read as one: not a display
  * buffer with its own target. God of War: Ascension's intro uses only two
  * display buffers and puts a depth surface where the third one lies; the menu
@@ -15340,7 +15360,7 @@ static ID3D12Resource* fb_copy(int slot)
  * rare all-yellow frame. */
 static int tex_reads_depth(const D3D12DrawRecord* dr, int u)
 {
-    return dr->tex[u].set && ((dr->tex_zok >> u) & 1u) &&
+    return dr->tex[u].set && ((dr->tex_zok >> u) & 1u) && tex_can_be_surface(dr->tex[u].fmt) &&
            tex_rt_key(dr->tex[u].raw, dr->tex[u].off) == dr->tex[u].raw;
 }
 
@@ -15397,6 +15417,34 @@ static int off_ds_find(u32 off)
     for (int i = 0; i < MAX_OFF_DS; i++)
         if (s_d3d.off_ds[i].res && s_d3d.off_ds[i].off == off) return i;
     return -1;
+}
+
+/* A compressed texture at the offset of a surface still in the tables: said for
+ * the first eight offsets, so a player's log shows where the old surface would
+ * have been drawn in its place. The tables are read without off_rt_find, which
+ * would mark the target as in use. */
+static void dxt_over_surface_note(const D3D12DrawRecord* dr, int u)
+{
+    static u32 said[8];
+    static int n;
+    const u32 raw = dr->tex[u].raw;
+    if (n >= 8 || !raw) return;
+    u32 w = 0, h = 0;
+    const char* what = NULL;
+    const int z = off_ds_find(raw);
+    if (z >= 0) { what = "depth surface"; w = s_d3d.off_ds[z].w; h = s_d3d.off_ds[z].h; }
+    else if (off_bit_get(s_ort_bits, raw)) {
+        for (int i = 0; i < MAX_OFF_RTS && !what; i++)
+            if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == raw) {
+                what = "render target"; w = s_d3d.off_rt[i].w; h = s_d3d.off_rt[i].h;
+            }
+    }
+    if (!what) return;
+    for (int i = 0; i < n; i++) if (said[i] == raw) return;
+    said[n++] = raw;
+    fprintf(stderr, "[tex] unit %d: a compressed texture (format 0x%02X, %ux%u) at 0x%08X, where a %ux%u %s was: "
+                    "the texture is read, not the old surface%c",
+            u, dr->tex[u].fmt, dr->tex[u].w, dr->tex[u].h, raw, w, h, what, 10);
 }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE off_ds_dsv(int i)
@@ -18042,7 +18090,7 @@ static void rf_prepass(u32 from, u32 to)
              * final frame; and a copy of a display the CPU filled (its opening
              * video, copied to main memory) is read from guest memory. */
             int guest_nonzero = 0;
-            if (dr->tex[_u].set && off_rt_find(tex_rt_key(dr->tex[_u].raw, dr->tex[_u].off)) >= 0) guest_nonzero = 1;
+            if (dr->tex[_u].set && off_rt_find(dr_tex_rt_key(dr, _u)) >= 0) guest_nonzero = 1;
             else if (dr->tex[_u].set && s_screen_copy && dr->tex[_u].off &&
                 dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height) {
                 extern uint8_t* vm_base;
@@ -18087,7 +18135,8 @@ static void rf_prepass(u32 from, u32 to)
                 }
             }
             if (dr->tex[_u].set) {
-                int rt = off_rt_find(tex_rt_key(dr->tex[_u].raw, dr->tex[_u].off));
+                if (!tex_can_be_surface(dr->tex[_u].fmt)) dxt_over_surface_note(dr, _u);
+                int rt = off_rt_find(dr_tex_rt_key(dr, _u));
                 if (rt >= 0) {
                     dr->tex_rt[_u] = rt;
                     /* An RGBA8 target read as Y16_X16_FLOAT: the bytes are two
@@ -18125,7 +18174,8 @@ static void rf_prepass(u32 from, u32 to)
                 if (dr->tex[_u].off &&
                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B ||
                      (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9A ||
-                     _bf == 0x94 || _bf == 0x95 || _bf == 0x9C || _bf == 0x9F)) {
+                     _bf == 0x94 || _bf == 0x95 || _bf == 0x9C || _bf == 0x9F ||
+                     rsx_texture_is_packed_colour(_bf))) {
                     double _tt = perf_on() ? perf_now() : 0.0;
                     int _cube = dr->tex[_u].cube && dr_cube_tex_on();
                     const int _vol = !_cube && dr_unit_vol(dr, _u);
@@ -22902,6 +22952,13 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
     }
 }
 
+static int tex_packed_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("RSX_TEX_PACKED"); v = !(e && atoi(e) == 0); }
+    return v;
+}
+
 static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
 {
     (void)ud;
@@ -23033,6 +23090,10 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
           * it every glyph drew as a solid quad), Y16_X16, X32_FLOAT and
           * Y16_X16_FLOAT (its post-process intermediates). */
          base_fmt == 0x94 || base_fmt == 0x95 || base_fmt == 0x9C || base_fmt == 0x9F ||
+         /* The packed 16-bit colours and D8R8G8B8, which the decode, the crossbar
+          * and the view's format have. Dropped here, the unit kept the texture an
+          * earlier draw had there. RSX_TEX_PACKED=0: dropped, as before. */
+         (rsx_texture_is_packed_colour(base_fmt) && tex_packed_on()) ||
          /* Depth textures, read from the depth surface at their offset
           * (dr_tex_depth_fmt): God of War: Ascension's shadow maps. Dropped,
           * the unit kept the texture bound before. */
@@ -23100,6 +23161,15 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                         unit, (tex->format >> 8) & 0xFFu, width, height,
                         (tex->format>>16)&0xFFFFu, (tex->format&4)?1:0, offset, 10); } }
         s_d3d.cur_texs[unit].set = 1;
+    } else if ((int)unit < s_units) {
+        /* The unit keeps what it had: said once a format, so a log names it. */
+        static u32 said;
+        const u32 bit = 1u << (base_fmt & 0x1Fu);
+        if (!(said & bit)) {
+            said |= bit;
+            fprintf(stderr, "[tex] unit %u: format 0x%02X (%ux%u at 0x%08X) is not read here: the unit keeps its "
+                            "earlier texture%c", unit, format, width, height, offset, 10);
+        }
     }
     if (base_fmt == 0x81 /* B8 */) {
         s_d3d.tex_src_offset = cellGcmResolveLocated((tex->format & 3) == 1, offset);

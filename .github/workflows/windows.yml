@@ -184,6 +184,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_texture_layout.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I libs/video /Fe:test_texture_sources.exe libs/video/tests/test_texture_sources.c libs/video/rsx_texture_layout.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_texture_sources.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I libs/video /Fe:test_rsx_primitives.exe libs/video/tests/test_rsx_primitives.c
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_rsx_primitives.exe
