@@ -9099,6 +9099,65 @@ static void cap_ds_write(OffDS* ds, u32 fi, const char* path)
     rb->lpVtbl->Release(rb);
 }
 
+/* Where a draw's unit takes its picture from, and what the guest's memory holds there, for the manifest: the level of
+ * detail it is kept to, the surface it is read from (if any), and for a compressed texture the mean colour of level 0
+ * and of the first level the minimum lets be read (rsx_texture_bc_summary). A material gone flat (God of War:
+ * Ascension's Kratos, pale yellow in HRTN100IGC) shows here as an empty or one-colour level, or as a surface. */
+static void cap_unit_source(FILE* mf, const D3D12DrawRecord* r, int u)
+{
+    extern uint8_t* vm_base;
+    const u32 c0 = r->tex[u].ctrl0;
+    fprintf(mf, "         raw=0x%08X ctrl0=0x%08X lod=%.2f..%.2f levels=%u", r->tex[u].raw, c0,
+            ((c0 >> 19) & 0xFFFu) / 256.0, ((c0 >> 7) & 0xFFFu) / 256.0, r->tex[u].mips);
+    if (r->tex_dz[u] >= 0)      fprintf(mf, " from=depth-plane[%d]", r->tex_dz[u]);
+    else if (r->tex_ds[u] >= 0) fprintf(mf, " from=depth[%d]", r->tex_ds[u]);
+    else if (r->tex_cv[u] >= 0) fprintf(mf, " from=target-as-half[%d]", r->tex_cv[u]);
+    else if (r->tex_rt[u] >= 0) fprintf(mf, " from=target[%d]", r->tex_rt[u]);
+    else                        fprintf(mf, " from=memory");
+    if (vm_base && r->tex[u].off && r->tex[u].w && r->tex[u].h && r->tex[u].w <= 4096u && r->tex[u].h <= 4096u) {
+        rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+        const u32 n = rsx_texture_mip_chain(r->tex[u].fmt, r->tex[u].w, r->tex[u].h, r->tex[u].mips, 0, lv);
+        u32 first = c0 >> 27 & 0xFu;   /* the minimum's whole levels */
+        if (n && first >= n) first = n - 1;
+        for (int k = 0; n && k < (first ? 2 : 1); k++) {
+            const rsx_tex_level* l = &lv[k ? first : 0];
+            u32 m[3], flat, zero;
+            if (l->tl.compressed && rsx_texture_bc_summary(vm_base + r->tex[u].off + l->offset, l->tl.face_bytes,
+                                                           l->tl.block_bytes, m, &flat, &zero))
+                fprintf(mf, " L%u=(%u,%u,%u) flat=%u%% zero=%u%%", k ? first : 0, m[0], m[1], m[2], flat, zero);
+        }
+    }
+    fputc(10, mf);
+}
+
+/* A draw's fragment program, by its words, once each to <dir>/programs.txt, and the draw's own constants. */
+static void cap_program(FILE* mf, FILE* pf, const D3D12DrawRecord* r)
+{
+    static u64 seen[2048];
+    static u32 n;
+    if (!r) { n = 0; return; }   /* a new capture */
+    if (!r->fp_snap) return;
+    fprintf(mf, "      program=%016llx", (unsigned long long)r->fp_shash);
+    if (r->fp_consts && r->fp_nconsts > 0) {
+        fprintf(mf, " k=");
+        for (int i = 0; i < r->fp_nconsts && i < 64; i++) {
+            float v[4];
+            memcpy(v, r->fp_consts + i * 16, sizeof v);
+            fprintf(mf, "[%g,%g,%g,%g]", v[0], v[1], v[2], v[3]);
+        }
+    }
+    fputc(10, mf);
+    if (!pf || n >= 2048) return;
+    for (u32 i = 0; i < n; i++) if (seen[i] == r->fp_shash) return;
+    seen[n++] = r->fp_shash;
+    fprintf(pf, "program=%016llx fp=0x%08X ctrl=0x%08X bytes=%u", (unsigned long long)r->fp_shash, r->fp_addr,
+            r->fp_ctrl, r->fp_snap_len);
+    for (u32 i = 0; i + 4 <= r->fp_snap_len; i += 4)
+        fprintf(pf, "%c%02X%02X%02X%02X", i % 16 ? ' ' : 10, r->fp_snap[i], r->fp_snap[i + 1], r->fp_snap[i + 2],
+                r->fp_snap[i + 3]);
+    fprintf(pf, "%c%c", 10, 10);
+}
+
 static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
 {
     char dir[300]; const char* base = getenv("RSX_CAP_DIR");
@@ -9112,6 +9171,9 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
     snprintf(path, sizeof path, "%s/manifest.txt", dir);
     FILE* mf = fopen(path, "w");
     if (mf) {
+        snprintf(path, sizeof path, "%s/programs.txt", dir);
+        FILE* pf = fopen(path, "w");
+        cap_program(NULL, NULL, NULL);
         fprintf(mf, "frame_count=%llu draws=%u backbuffer=%ux%u\n",
                 (unsigned long long)s_d3d.frame_count, ndraws, s_d3d.width, s_d3d.height);
         for (int i = 0; i < MAX_OFF_RTS; i++)
@@ -9165,8 +9227,12 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                       const u32 fo = cellGcmResolveLocated((r->fp_addr & 3u) == 1, r->fp_addr & ~3u);
                       if (fo != 0xFFFFFFFFu) fpm = rsx_fp_texture_units(vm_base + fo, FP_MAX_BYTES);
                   } }
+                if (r->fp_snap) fpm = r->fp_units;   /* the program as recorded */
+                cap_program(mf, pf, r);
                 for (int u = 0; u < VP_TEX_UNITS; u++)
-                    if (r->tex[u].set && ((fpm >> u) & 1u)) {
+                    if (!r->tex[u].set && fpm != 0xFFFFFFFFu && ((fpm >> u) & 1u))
+                        fprintf(mf, "      t%d SAMPLED BUT UNSET (reads 0)%c", u, 10);
+                    else if (r->tex[u].set && ((fpm >> u) & 1u)) {
                         /* The id the textures layer knows it by (rsx_tex_replace.h), from the guest's bytes as
                          * they are at the capture: which mod picture or dumped texture a draw sampled. */
                         char tid[32] = "";
@@ -9184,6 +9250,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                                 (r->tex[u].fmt & 0x40) ? ",NR" : "",
                                 r->tex[u].w, r->tex[u].h, r->tex[u].ctrl1 & 0xFFFF,
                                 r->tex[u].addr, r->tex[u].filter, r->tex[u].border, tid);
+                        cap_unit_source(mf, r, u);
                     }
             }
         }
@@ -9242,6 +9309,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                 nshown++;
             }
         }
+        if (pf) fclose(pf);
         fclose(mf);
     }
 

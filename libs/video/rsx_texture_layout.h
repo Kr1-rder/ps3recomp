@@ -258,6 +258,35 @@ static inline int rsx_texture_is_packed_colour(u32 format)
     }
 }
 
+/* What a run of BC1/BC2/BC3 blocks holds, by its colour endpoints, for a
+ * diagnostic: mean[0..2] is their mean colour in 0..255, *flat the share of the
+ * blocks (percent) whose two endpoints are one colour, and *zero the share that
+ * is all zero bytes (never written). At most 4,096 blocks are read, spread over
+ * the run. Returns the blocks read, 0 for a size that is no block's. */
+static inline u32 rsx_texture_bc_summary(const u8* src, u32 bytes, u32 block_bytes, u32 mean[3], u32* flat, u32* zero)
+{
+    mean[0] = mean[1] = mean[2] = *flat = *zero = 0;
+    if (!src || (block_bytes != 8 && block_bytes != 16) || bytes < block_bytes) return 0;
+    const u32 blocks = bytes / block_bytes, step = blocks > 4096u ? blocks / 4096u : 1u;
+    u32 n = 0, same = 0, empty = 0, sum[3] = { 0, 0, 0 };
+    for (u32 b = 0; b < blocks && n < 4096u; b += step, n++) {
+        const u8* p = src + b * block_bytes;
+        u32 any = 0;
+        for (u32 i = 0; i < block_bytes; i++) any |= p[i];
+        empty += !any;
+        const u8* c = p + block_bytes - 8;   /* the colour half is the last 8 bytes */
+        const u32 c0 = c[0] | ((u32)c[1] << 8), c1 = c[2] | ((u32)c[3] << 8);
+        same += c0 == c1;
+        sum[0] += ((c0 >> 11) + (c1 >> 11)) * 255u / 62u;
+        sum[1] += (((c0 >> 5) & 63u) + ((c1 >> 5) & 63u)) * 255u / 126u;
+        sum[2] += ((c0 & 31u) + (c1 & 31u)) * 255u / 62u;
+    }
+    for (int i = 0; i < 3; i++) mean[i] = sum[i] / n;
+    *flat = same * 100u / n;
+    *zero = empty * 100u / n;
+    return n;
+}
+
 #ifdef __cplusplus
 }
 #endif

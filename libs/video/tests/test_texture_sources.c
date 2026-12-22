@@ -55,6 +55,18 @@ int main(void)
         rsx_texture_component_remap(0xAAE4u, 0xA4u, map);   /* A, R, G, B */
         CHECK(out[map[1]] == 255 && out[map[2]] == 0 && out[map[3]] == 0 && out[map[0]] == 255, 0xA4u);
     }
+    /* The capture's summary of compressed blocks. */
+    {
+        u8 b[48] = { 0 };
+        u32 m[3], flat, zero;
+        b[8] = 0x00; b[9] = 0xF8; b[10] = 0x00; b[11] = 0xF8;     /* BC3: red to red */
+        b[24] = 0xFF; b[25] = 0xFF; b[26] = 0x00; b[27] = 0x00;   /* white to black */
+        CHECK(rsx_texture_bc_summary(b, sizeof b, 16, m, &flat, &zero) == 3, 0x88u);
+        CHECK(m[0] == (255u + 127u) / 3u && m[1] == 42u && m[2] == 42u, 0x88u);
+        CHECK(flat == 66 && zero == 33, 0x88u);   /* the red one and the empty one; the empty one */
+        CHECK(rsx_texture_bc_summary(b, 4, 8, m, &flat, &zero) == 0, 0x86u);
+        CHECK(rsx_texture_bc_summary(b, sizeof b, 0, m, &flat, &zero) == 0, 0x85u);
+    }
     if (g_fail) { printf("%d failed\n", g_fail); return 1; }
     printf("texture sources: all passed\n");
     return 0;
