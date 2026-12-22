@@ -9158,6 +9158,91 @@ static void cap_program(FILE* mf, FILE* pf, const D3D12DrawRecord* r)
     fprintf(pf, "%c%c", 10, 10);
 }
 
+/* The bytes of an array's elements lo..hi (at most 64 of them, evenly spread), for the manifest: each byte's smallest
+ * and largest value over them, 8 bytes at most. base + index * stride wraps as the shader's u32 arithmetic does. */
+static void cap_elem_range(FILE* mf, const u8* half, u64 room, u32 base, u32 stride, u32 bytes, u32 lo, u32 hi)
+{
+    u8 mn[8], mx[8];
+    u32 n = 0, out = 0;
+    const u32 step = hi - lo >= 64u ? (hi - lo) / 63u : 1u;
+    if (bytes > 8u) bytes = 8u;
+    memset(mn, 255, sizeof mn);
+    memset(mx, 0, sizeof mx);
+    for (u64 i = lo; i <= hi; i += step) {
+        const u32 at = base + (u32)i * stride;
+        if ((u64)at + bytes > room) { out++; continue; }
+        for (u32 b = 0; b < bytes; b++) {
+            const u8 v = half[at + b];
+            if (v < mn[b]) mn[b] = v;
+            if (v > mx[b]) mx[b] = v;
+        }
+        n++;
+    }
+    if (!n) { fprintf(mf, " none-in-range"); return; }
+    for (u32 b = 0; b < bytes; b++) fprintf(mf, "%c%02X-%02X", b ? ',' : ' ', mn[b], mx[b]);
+    if (out) fprintf(mf, " (%u outside)", out);
+}
+
+/* What a draw's vertex arrays held, for the manifest: each input's array (guest offset, stride, type, components) or
+ * the constant it reads instead, and for the inputs a texture coordinate or a colour comes in by (2 and 9 in God of
+ * War: Ascension) the range of the bytes the shader read ("gpu") and of the guest's own there now ("mem"). par: the
+ * half of the buffers the batch's records used. A lit segment's other arrays are copied from the same bytes. */
+static void cap_vertex_arrays(FILE* mf, const D3D12DrawRecord* r, u32 par)
+{
+    extern uint8_t* vm_base;
+    extern u32 cellGcmResolveLocated(int local, u32 offset);
+    if (!r->is_vp || !s_d3d.vp_cb_mapped || !s_d3d.vp_vb_mapped) return;
+    const u64 half_off = (u64)par * MAX_VERTICES * 256u;      /* 256: VP_VERT_STRIDE */
+    const u8* half = (const u8*)s_d3d.vp_vb_mapped + half_off;
+    const u64 room = (u64)MAX_VERTICES * 256u * 2u + s_res_vb_size - half_off;
+    fprintf(mf, "      vp=%08x", r->vs_idx >= 0 && r->vs_idx < VP_VS_CACHE ? s_d3d.vp_vs[r->vs_idx].hash : 0u);
+    if (!r->seg_n || r->vertex_count) {   /* fetched on the CPU: 16 float4 a vertex */
+        fprintf(mf, " fetched n=%u", r->vertex_count);
+        for (int k = 0; r->vertex_count && k < 2; k++) {
+            const u32 at = r->vb_byte_offset + (k ? 9u : 2u) * 16u;
+            float v[4];
+            if ((u64)at + sizeof v > room) continue;
+            memcpy(v, half + at, sizeof v);
+            fprintf(mf, " v%u[0]=(%g,%g,%g,%g)", k ? 9u : 2u, v[0], v[1], v[2], v[3]);
+        }
+        fputc(10, mf);
+        return;
+    }
+    u32 fa[64];
+    float fk[64];
+    const u8* cb = (const u8*)s_d3d.vp_cb_mapped + ((u64)par * VP_CB_SLOTS + r->cb_slot) * VP_CB_STRIDE + VP_CB_RAW_OFF;
+    memcpy(fa, cb, sizeof fa);
+    memcpy(fk, cb + sizeof fa, sizeof fk);
+    fprintf(mf, " raw segs=%u", r->seg_n);
+    for (int i = 0; i < 16; i++) {
+        if (fa[i * 4 + 3])
+            fprintf(mf, " a%d=%08X/%u/t%ux%u", i, fa[i * 4], fa[i * 4 + 1], fa[i * 4 + 2] & 15u, fa[i * 4 + 2] >> 4);
+        else if (i == 2 || i == 9)
+            fprintf(mf, " a%d=const(%g,%g,%g,%g)[%08X/%08X]", i, fk[i * 4], fk[i * 4 + 1], fk[i * 4 + 2],
+                    fk[i * 4 + 3], fa[i * 4], fa[i * 4 + 1]);   /* and the array it left: offset, format */
+    }
+    fputc(10, mf);
+    for (u32 s = 0; s < r->seg_n && s < 4u && r->seg_first + s < VP_MAX_SEGS; s++) {
+        const VPRawSeg* sg = &s_seg[r->seg_first + s];
+        u32 h[16];
+        if (!sg->count || (u64)sg->hdr + sizeof h > room) continue;
+        memcpy(h, half + sg->hdr, sizeof h);
+        fprintf(mf, "      seg%u n=%u v=%u..%u lit=%d", s, sg->count, sg->lo, sg->hi, sg->lit);
+        for (int k = 0; k < 2; k++) {
+            const u32 i = k ? 9u : 2u, stride = fa[i * 4 + 1];
+            if (!fa[i * 4 + 3]) continue;
+            const u32 t = fa[i * 4 + 2] & 15u, c = fa[i * 4 + 2] >> 4;
+            const u32 bytes = t == 4u || t == 7u ? c : t == 6u ? 4u : t == 1u || t == 3u || t == 5u ? 2u * c : 4u * c;
+            fprintf(mf, " a%u gpu", i);
+            cap_elem_range(mf, half, room, h[i], stride, bytes, sg->lo, sg->hi);
+            const u32 ea = cellGcmResolveLocated(!(fa[i * 4] & 0x80000000u), fa[i * 4] & 0x7FFFFFFFu);
+            fprintf(mf, " mem@%08X", ea);
+            if (vm_base) cap_elem_range(mf, vm_base, 0xE0000000ull, ea, stride, bytes, sg->lo, sg->hi);
+        }
+        fputc(10, mf);
+    }
+}
+
 static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
 {
     char dir[300]; const char* base = getenv("RSX_CAP_DIR");
@@ -9229,6 +9314,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                   } }
                 if (r->fp_snap) fpm = r->fp_units;   /* the program as recorded */
                 cap_program(mf, pf, r);
+                cap_vertex_arrays(mf, r, (u32)(s_d3d.vp_parity ^ 1));
                 for (int u = 0; u < VP_TEX_UNITS; u++)
                     if (!r->tex[u].set && fpm != 0xFFFFFFFFu && ((fpm >> u) & 1u))
                         fprintf(mf, "      t%d SAMPLED BUT UNSET (reads 0)%c", u, 10);
@@ -13882,17 +13968,20 @@ static unsigned long long s_cb_written, s_cb_shared, s_cb_same_bank;
 
 /* The raw-fetch attribute table for this draw's slot: the shader's vp_fa/vp_fk
  * (see s_vp_raw_hlsl), from the state the draw was recorded with. */
+static int rt_cap_on(void);
 static void vp_record_raw_cb(u32 slot, const rsx_state* st)
 {
     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
     u32 fa[64];
     float fk[64];
+    const int cap = rt_cap_on();
     for (int i = 0; i < 16; i++) {
         const rsx_vertex_attrib* a = &st->vertex_attribs[i];
         const u32 on = (a->enabled && a->stride) ? 1u : 0u;
         u32 c = a->size ? a->size : 4; if (c > 4) c = 4;
-        fa[i * 4 + 0] = 0;
-        fa[i * 4 + 1] = on ? a->stride : 0;
+        /* the offset, and the format of an array that is off: the shader reads neither, cap_vertex_arrays does */
+        fa[i * 4 + 0] = cap ? a->offset : 0;
+        fa[i * 4 + 1] = on ? a->stride : cap ? a->format : 0;
         fa[i * 4 + 2] = (a->type & 15u) | (c << 4);
         fa[i * 4 + 3] = on;
         /* What an array leaves out is 0, 0, 0, 1 as the input assembler's is, not the attribute's
