@@ -642,8 +642,13 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
     uint32_t line = ea & ~127u;
-    ppu_resv_break_line(ea);
+    /* The fence comes before the PPU scan too: a PPU reservation is the same
+     * store-then-load shape as an SPU's (reserve_addr, then the line). Scanned
+     * before the fence, the new data could still be in this core's store buffer
+     * while reserve_addr read as "none": the PPU then read the old line and its
+     * stdcx. passed. God of War: Ascension's inflate queue lost a wake that way. */
     spu_coh_writer_fence();
+    ppu_resv_break_line(ea);
     spu_coh_wake_watches(line);
     uint32_t ci = 0;
     spu_coh_entry* ce = __atomic_load_n(&s_coh_ctxs, __ATOMIC_ACQUIRE);
@@ -693,8 +698,8 @@ static SPU_NOINLINE_COLD void spu_coh_stats(uint32_t line)
 void spu_coh_notify_write(uint32_t ea)
 {
     uint32_t line = ea & ~127u;
+    spu_coh_writer_fence();   /* before both scans: see spu_coh_notify_write_except */
     ppu_resv_break_line(ea);
-    spu_coh_writer_fence();
     spu_coh_wake_watches(line);
     if (__builtin_expect(s_coh_stats != 0, 0)) {
         if (s_coh_stats < 0) s_coh_stats = getenv("SPU_COH_STATS") ? 1 : 0;
