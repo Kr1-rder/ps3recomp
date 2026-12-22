@@ -5664,12 +5664,16 @@ static void ov_toast(const char* msg)
     InterlockedExchangePointer((void* volatile*)&s_toast_msg, (void*)msg);
 }
 
-/* Trophy notices (rsx_d3d12_backend_trophy): a queue, each shown in turn at the top centre for six
- * seconds, fading in and out. Any thread adds at the tail; the presenting thread alone takes the head. */
+/* Trophy notices (rsx_d3d12_backend_trophy): a queue, each shown in turn at the top right for five
+ * seconds (a platinum seven), sliding in and out. Any thread adds at the tail; the presenting thread alone takes the head. */
 #define OVT_QUEUE   8
-#define OVT_SHOW_MS 6000
-#define OVT_FADE_IN 250
-#define OVT_FADE_OUT 400
+#define OVT_IN_MS   60
+#define OVT_OUT_MS  200
+#define OVT_GAP_MS  570     /* between two */
+#define OVT_HOLD_MS(grade) ((grade) == 1 ? 7000 : 5150)
+#define OVT_RING_AT 350     /* the badge's ring: its first, how long one lasts, and from one to the next */
+#define OVT_RING_MS 1000
+#define OVT_RING_EVERY 2030
 typedef struct {
     char caption[96];             /* UTF-8 */
     char name[192];               /* UTF-8 */
@@ -5717,7 +5721,7 @@ static OvTrophy* ovt_current(ULONGLONG now)
     while (s_ovt_n > 0) {
         t = &s_ovt_q[s_ovt_head];
         if (!t->start) t->start = now;
-        if (now - t->start < OVT_SHOW_MS) break;
+        if (now - t->start < (ULONGLONG)(OVT_IN_MS + OVT_HOLD_MS(t->grade) + OVT_OUT_MS + OVT_GAP_MS)) break;
         free(t->icon);
         memset(t, 0, sizeof *t);
         s_ovt_head = (s_ovt_head + 1) % OVT_QUEUE;
@@ -6712,24 +6716,47 @@ static void ovi_render(unsigned char* dst, u32 font_px, const char* text, float 
 static void ovt_grade_rgb(int grade, float* r, float* g, float* b)
 {
     switch (grade) {
-    case 1:  *r = 0.70f; *g = 0.80f; *b = 0.94f; break;
-    case 2:  *r = 0.92f; *g = 0.75f; *b = 0.24f; break;
-    case 3:  *r = 0.78f; *g = 0.80f; *b = 0.83f; break;
-    default: *r = 0.82f; *g = 0.55f; *b = 0.33f; break;
+    case 1:  *r = 0.667f; *g = 0.792f; *b = 0.933f; break;
+    case 2:  *r = 0.894f; *g = 0.698f; *b = 0.282f; break;
+    case 3:  *r = 0.722f; *g = 0.753f; *b = 0.800f; break;
+    default: *r = 0.690f; *g = 0.361f; *b = 0.337f; break;
     }
 }
 
-/* Trophy t's notice into s_ovt_img, premultiplied RGBA with rows OV_W * 4 apart, at most OV_W x OVT_H; its
- * size comes back in *pw, *ph. A rounded box of 88% near-black; in it the trophy's picture, area-sampled to a
- * square, and two lines: the caption in the grade's colour, the trophy's name in white under it. GDI draws
- * the text, for its coverage; the strings are UTF-8, for names in any of the title's languages. */
+/* Trophy t's notice into s_ovt_img, premultiplied RGBA with rows OV_W * 4 apart; its size comes back in *pw, *ph. The
+ * card of Kris's other God of War ports: h texels high (80 at 1080 lines) and 5.9 times as wide, dark, with round
+ * corners; the trophy's picture, its name, under it a cup in the grade's colour and the caption, and on the right a
+ * light disc with a four-point star. GDI draws the text, for its coverage; the strings are UTF-8, for names in any of
+ * the title's languages. */
 static unsigned char s_ovt_img[OV_W * OVT_H * 4];
-static void ovt_render(const OvTrophy* t, u32 font_px, u32* pw, u32* ph)
+#define OVT_BADGE_X 0.42f   /* the badge's middle from the right edge, and its radius: in card heights */
+#define OVT_BADGE_R 0.17f
+
+/* Whether (u, v), in a unit box, is inside the cup. */
+static int ovt_cup(float u, float v)
+{
+    const float a = fabsf(u - 0.5f);
+    if (v >= 0.08f && v < 0.16f) return a < 0.31f;   /* the rim */
+    if (v >= 0.16f && v < 0.58f) {                   /* the bowl, a handle on each side */
+        const float t = (v - 0.16f) / 0.42f, dx = (a - 0.28f) / 0.16f, dy = (v - 0.29f) / 0.14f, d = dx * dx + dy * dy;
+        return a < 0.26f * sqrtf(1.0f - t * t * 0.9f) || (d < 1.0f && d > 0.4f && a > 0.24f);
+    }
+    if (v >= 0.58f && v < 0.78f) return a < 0.05f;
+    return v >= 0.78f && v < 0.92f && a < 0.20f;
+}
+
+static void ovt_render(const OvTrophy* t, u32 h, u32* pw, u32* ph)
 {
     static HDC dc;
     static u32* bits;
     static HFONT f_big, f_small;
     static u32 font_size;
+    *pw = *ph = 0;
+    if (h > OVT_H) h = OVT_H;
+    if ((float)h * 5.9f > (float)OV_W) h = (u32)((float)OV_W / 5.9f);
+    const int bh = (int)h, bw = (int)((float)h * 5.9f);
+    const float H = (float)bh, B = (float)bw;
+    if (bh < 24) return;
     if (!dc) {
         BITMAPINFO bi;
         memset(&bi, 0, sizeof bi);
@@ -6740,62 +6767,63 @@ static void ovt_render(const OvTrophy* t, u32 font_px, u32* pw, u32* ph)
         bi.bmiHeader.biBitCount = 32;
         dc = CreateCompatibleDC(NULL);
         HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&bits, NULL, 0) : NULL;
-        if (!bmp || !bits) { dc = NULL; *pw = *ph = 0; return; }
+        if (!bmp || !bits) { dc = NULL; return; }
         SelectObject(dc, bmp);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
     }
-    if (font_size != font_px) {
+    if (font_size != h) {
         if (f_big) DeleteObject(f_big);
         if (f_small) DeleteObject(f_small);
-        f_big = CreateFontW(-(int)font_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        f_big = CreateFontW(-(int)(H * 0.37f + 0.5f), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
                           L"Segoe UI");
-        f_small = CreateFontW(-(int)(font_px * 3 / 4), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        f_small = CreateFontW(-(int)(H * 0.30f + 0.5f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
                             L"Segoe UI");
-        font_size = font_px;
+        font_size = h;
     }
-    const int pad = (int)(font_px * 11 / 20), icon = (int)(font_px * 12 / 5), gap = pad;
-    const int bh = icon + 2 * pad;
-    if (bh > OVT_H) { *pw = *ph = 0; return; }
     wchar_t cap[96], name[192];
     if (!MultiByteToWideChar(CP_UTF8, 0, t->caption, -1, cap, 96)) cap[0] = 0;
     if (!MultiByteToWideChar(CP_UTF8, 0, t->name, -1, name, 192)) name[0] = 0;
-    const int cl = (int)wcslen(cap), nl = (int)wcslen(name);
     memset(bits, 0, (size_t)OV_W * OVT_H * 4);
-    SIZE cs = {0, 0}, ns = {0, 0};
-    SelectObject(dc, f_small);
-    GetTextExtentPoint32W(dc, cap, cl, &cs);
+    const float bx = B - OVT_BADGE_X * H, by = H * 0.5f, br = OVT_BADGE_R * H;   /* the badge */
+    const int tx = (int)(0.99f * H), cup = (int)(0.30f * H), right = (int)(bx - br - 0.10f * H), split = (int)(0.54f * H);
+    /* a name or caption too long for the card ends in an ellipsis */
+    RECT rc = { tx, (LONG)(0.36f * H - 0.30f * H), right, (LONG)(0.36f * H + 0.30f * H) };
     SelectObject(dc, f_big);
-    GetTextExtentPoint32W(dc, name, nl, &ns);
-    const int tx = pad + icon + gap, line_gap = (int)(font_px / 8), tmax = OV_W - pad;
-    const int cy0 = pad + (icon - (cs.cy + line_gap + ns.cy)) / 2, ny0 = cy0 + cs.cy + line_gap;
-    RECT rc = { tx, cy0, tmax, cy0 + cs.cy };   /* a name too long for the box ends in an ellipsis */
+    DrawTextW(dc, name, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    rc.left = tx + cup + cup / 3;
+    rc.top = (LONG)(0.715f * H - 0.25f * H);
+    rc.bottom = (LONG)(0.715f * H + 0.25f * H);
     SelectObject(dc, f_small);
-    DrawTextW(dc, cap, cl, &rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    rc.top = ny0;
-    rc.bottom = ny0 + ns.cy;
-    SelectObject(dc, f_big);
-    DrawTextW(dc, name, nl, &rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(dc, cap, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     GdiFlush();
-    int bw = tx + (cs.cx > ns.cx ? cs.cx : ns.cx) + pad;
-    if (bw > OV_W) bw = OV_W;
     float gr, gg, gb;
     ovt_grade_rgb(t->grade, &gr, &gg, &gb);
-    const float rad = (float)bh * 0.22f;   /* the box's corners */
-    for (int y = 0; y < OVT_H; y++) {
-        for (int x = 0; x < OV_W; x++) {
+    const float rad = 0.11f * H;
+    const int icon = (int)(0.58f * H + 0.5f), icx = (int)(0.5f * H - (float)icon * 0.5f), icy = (bh - icon) / 2;
+    const int cuy = (int)(0.715f * H - (float)cup * 0.5f);
+    memset(s_ovt_img, 0, sizeof s_ovt_img);
+    for (int y = 0; y < bh; y++) {
+        for (int x = 0; x < bw; x++) {
             unsigned char* o = s_ovt_img + ((size_t)y * OV_W + x) * 4;
-            if (x >= bw || y >= bh) { o[0] = o[1] = o[2] = o[3] = 0; continue; }
             const float px = (float)x + 0.5f, py = (float)y + 0.5f;
-            const float qx = px < rad ? rad - px : px > (float)bw - rad ? px - ((float)bw - rad) : 0.0f;
-            const float qy = py < rad ? rad - py : py > (float)bh - rad ? py - ((float)bh - rad) : 0.0f;
-            const float box = ovi_clamp01(rad - sqrtf(qx * qx + qy * qy) + 0.5f);
-            float a = 0.88f * box, r = 10.0f / 255.0f * a, g = 12.0f / 255.0f * a, b = 18.0f / 255.0f * a;
+            const float qx = px < rad ? rad - px : px > B - rad ? px - (B - rad) : 0.0f;
+            const float qy = py < rad ? rad - py : py > H - rad ? py - (H - rad) : 0.0f;
+            const float box = ovi_clamp01(rad - sqrtf(qx * qx + qy * qy) + 0.5f), u = px / B;
+            float a = 242.0f / 255.0f * box;
+            float r = (31.0f - 13.0f * u) / 255.0f * a, g = (34.0f - 13.0f * u) / 255.0f * a, b = (40.0f - 13.0f * u) / 255.0f * a;
+            if (t->grade == 1) {   /* platinum: a line of light round the card */
+                const float edge = px < B - px ? px : B - px, ey = py < H - py ? py : H - py;
+                const float d = qx > 0.0f && qy > 0.0f ? rad - sqrtf(qx * qx + qy * qy) : edge < ey ? edge : ey;
+                const float k = ovi_clamp01(1.0f - d / (0.05f * H)) * 0.6f * box;
+                r += (0.77f * k) * (1.0f - r); g += (0.87f * k) * (1.0f - g); b += k * (1.0f - b);
+                if (a < k) a = k;
+            }
             /* the picture: the mean of the source pixels under this one, premultiplied */
-            if (t->icon && x >= pad && x < pad + icon && y >= pad && y < pad + icon) {
-                const int ix = x - pad, iy = y - pad;
+            if (t->icon && x >= icx && x < icx + icon && y >= icy && y < icy + icon) {
+                const int ix = x - icx, iy = y - icy;
                 int sx0 = ix * t->iw / icon, sx1 = (ix + 1) * t->iw / icon;
                 int sy0 = iy * t->ih / icon, sy1 = (iy + 1) * t->ih / icon;
                 if (sx1 <= sx0) sx1 = sx0 + 1;
@@ -6818,19 +6846,48 @@ static void ovt_render(const OvTrophy* t, u32 font_px, u32* pw, u32* ph)
                     a = sa + a * (1.0f - sa);
                 }
             }
+            /* the cup beside the caption (and in the picture's place without one), and the badge: 4 x 4 samples */
+            const int small = x >= tx && x < tx + cup && y >= cuy && y < cuy + cup;
+            const int large = !t->icon && x >= icx && x < icx + icon && y >= icy && y < icy + icon;
+            if (small || large) {
+                const float ox = (float)(small ? tx : icx), oy = (float)(small ? cuy : icy), z = (float)(small ? cup : icon);
+                int n = 0;
+                for (int k = 0; k < 16; k++)
+                    n += ovt_cup(((float)x - ox + ((float)(k & 3) + 0.5f) * 0.25f) / z, ((float)y - oy + ((float)(k >> 2) + 0.5f) * 0.25f) / z);
+                const float c = (float)n / 16.0f * box;
+                r = gr * c + r * (1.0f - c); g = gg * c + g * (1.0f - c); b = gb * c + b * (1.0f - c);
+                a = c + a * (1.0f - c);
+            }
+            if (fabsf(px - bx) < br + 1.0f && fabsf(py - by) < br + 1.0f) {
+                int disc = 0, star = 0;
+                for (int k = 0; k < 16; k++) {
+                    const float vx = fabsf((float)x + ((float)(k & 3) + 0.5f) * 0.25f - bx) / br;
+                    const float vy = fabsf((float)y + ((float)(k >> 2) + 0.5f) * 0.25f - by) / br;
+                    disc += vx * vx + vy * vy < 1.0f;
+                    star += powf(vx / 0.74f, 0.6f) + powf(vy / 0.74f, 0.6f) < 1.0f;
+                }
+                const float c = (float)disc / 16.0f, d = (float)star / 16.0f, l = 246.0f / 255.0f;
+                r = (l + (18.0f / 255.0f - l) * d) * c + r * (1.0f - c);
+                g = (l + (21.0f / 255.0f - l) * d) * c + g * (1.0f - c);
+                b = (l + (27.0f / 255.0f - l) * d) * c + b * (1.0f - c);
+                a = c + a * (1.0f - c);
+            }
             /* the text */
             const u32 p = bits[(size_t)y * OV_W + x];
             u32 cov = p & 0xFF;
             if (((p >> 8) & 0xFF) > cov) cov = (p >> 8) & 0xFF;
             if (((p >> 16) & 0xFF) > cov) cov = (p >> 16) & 0xFF;
             if (cov) {
-                const float c = (float)cov / 255.0f * box;
-                const int caption = y < ny0;
-                r = (caption ? gr : 1.0f) * c + r * (1.0f - c);
-                g = (caption ? gg : 1.0f) * c + g * (1.0f - c);
-                b = (caption ? gb : 1.0f) * c + b * (1.0f - c);
+                const float c = (float)cov / 255.0f * box, l = y < split ? 244.0f / 255.0f : 203.0f / 255.0f;
+                r = l * c + r * (1.0f - c);
+                g = l * c + g * (1.0f - c);
+                b = l * c + b * (1.0f - c);
                 a = c + a * (1.0f - c);
             }
+            if (a > 1.0f) a = 1.0f;
+            if (r > a) r = a;
+            if (g > a) g = a;
+            if (b > a) b = a;
             o[0] = (unsigned char)(r * 255.0f + 0.5f);
             o[1] = (unsigned char)(g * 255.0f + 0.5f);
             o[2] = (unsigned char)(b * 255.0f + 0.5f);
@@ -6841,8 +6898,9 @@ static void ovt_render(const OvTrophy* t, u32 font_px, u32* pw, u32* ph)
     *ph = (u32)bh;
 }
 
-/* The rendered notice, w x h, into its band at dst (rows OV_W * 4 apart), every value times k for a fade. */
-static void ovt_put(unsigned char* dst, u32 w, u32 h, float k)
+/* The rendered notice, w x h, into its band at dst (rows OV_W * 4 apart), every value times k for a fade. ring: how
+ * far (0..1) the badge's ring is on its way out, below 0 for none. */
+static void ovt_put(unsigned char* dst, u32 w, u32 h, float k, float ring)
 {
     const u32 kk = (u32)(k * 256.0f + 0.5f);
     for (u32 y = 0; y < h; y++) {
@@ -6855,6 +6913,22 @@ static void ovt_put(unsigned char* dst, u32 w, u32 h, float k)
         for (u32 i = 0; i < w * 4; i++)
             d[i] = (unsigned char)((s[i] * kk + 128) >> 8);
     }
+    if (ring < 0.0f || !w || !h) return;
+    const float H = (float)h, bx = (float)w - OVT_BADGE_X * H, by = H * 0.5f, r = OVT_BADGE_R * H;
+    const float rr = r * (1.0f + 1.1f * ring), half = 0.06f * r > 0.6f ? 0.06f * r : 0.6f, top = 0.55f * (1.0f - ring) * k;
+    const int x0 = (int)(bx - rr - half - 1.0f), x1 = (int)(bx + rr + half + 2.0f);
+    const int y0 = (int)(by - rr - half - 1.0f), y1 = (int)(by + rr + half + 2.0f);
+    for (int y = y0 < 0 ? 0 : y0; y < y1 && y < (int)h; y++)
+        for (int x = x0 < 0 ? 0 : x0; x < x1 && x < (int)w; x++) {
+            const float dx = (float)x + 0.5f - bx, dy = (float)y + 0.5f - by;
+            const float c = ovi_clamp01(half + 0.5f - fabsf(sqrtf(dx * dx + dy * dy) - rr)) * top;
+            unsigned char* d = dst + ((size_t)y * OV_W + (size_t)x) * 4;
+            if (c > 0.0f)   /* the upload heap is slow to read: from the picture, not from d */
+                for (int i = 0; i < 4; i++) {
+                    const float s = (float)s_ovt_img[((size_t)y * OV_W + (size_t)x) * 4 + (size_t)i] * k;
+                    d[i] = (unsigned char)((i == 3 ? 255.0f : 246.0f) * c + s * (1.0f - c) + 0.5f);
+                }
+        }
 }
 
 /* Rows [y0, y1) of this frame's upload buffer into the overlay's texture. */
@@ -7308,17 +7382,31 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
      * upload buffer and it fades in and out. */
     static unsigned tro_seq;
     static u32 tro_px, tw, th;
+    float tro_out = 1.0f;   /* 0 in its place, 1 slid out of the picture */
+    const u32 card_h = (u32)((float)s_d3d.bb_h * 80.0f / 1080.0f + 0.5f);
     if (tro) {
-        if (tro->seq != tro_seq || tro_px != font_px) {
-            ovt_render(tro, font_px, &tw, &th);
+        if (tro->seq != tro_seq || tro_px != card_h) {
+            ovt_render(tro, card_h, &tw, &th);
             tro_seq = tro->seq;
-            tro_px = font_px;
+            tro_px = card_h;
         }
         const ULONGLONG el = now >= tro->start ? now - tro->start : 0;
-        float k = 1.0f;
-        if (el < OVT_FADE_IN) k = (float)el / (float)OVT_FADE_IN;
-        else if (el + OVT_FADE_OUT > OVT_SHOW_MS) k = (float)(OVT_SHOW_MS - el) / (float)OVT_FADE_OUT;
-        ovt_put(s_d3d.ov_up_ptr[fi] + (size_t)(OV_ROWS_H + OVS_H + OVI_H) * OV_W * 4, tw, th, k);
+        const ULONGLONG hold = (ULONGLONG)OVT_HOLD_MS(tro->grade);
+        float k = 0.0f, ring = -1.0f;   /* past its time, the gap before the next: not shown */
+        if (el < OVT_IN_MS) {
+            k = (float)el / (float)OVT_IN_MS;
+            tro_out = (1.0f - k) * (1.0f - k);
+        } else if (el < OVT_IN_MS + hold) {
+            k = 1.0f;
+            tro_out = 0.0f;
+            if (el >= OVT_RING_AT && (el - OVT_RING_AT) % OVT_RING_EVERY < OVT_RING_MS)
+                ring = (float)((el - OVT_RING_AT) % OVT_RING_EVERY) / (float)OVT_RING_MS;
+        } else if (el < OVT_IN_MS + hold + OVT_OUT_MS) {
+            const float u = (float)(el - OVT_IN_MS - hold) / (float)OVT_OUT_MS;
+            k = 1.0f - u;
+            tro_out = u * u;
+        }
+        ovt_put(s_d3d.ov_up_ptr[fi] + (size_t)(OV_ROWS_H + OVS_H + OVI_H) * OV_W * 4, tw, th, k, ring);
     }
     /* A system question: drawn when it changes (the cursor moves), into its band every frame it is up. */
     static PS3SysDialog s_dlg_view;
@@ -7405,8 +7493,11 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     const float bw = (float)s_d3d.bb_w, bh = (float)s_d3d.bb_h;
     float msg_y = bh * 0.08f;
     if (tro && tw && th) {
-        /* the trophy's notice at the top centre, a texel to a pixel; a message goes under it */
-        const float x = floorf((bw - (float)tw) * 0.5f), y = floorf(bh * 0.04f);
+        /* the trophy's notice at the top right, a texel to a pixel, from the side; left of the stats panel when that shows */
+        float mx = 44.0f * bh / 1080.0f;
+        if (panel && pw && ph)
+            mx = (ovs_stats_on() ? (float)pfont + (float)pw : (float)ovn_px(44.0f, nk) + (float)(pw - po)) + 12.0f * bh / 1080.0f;
+        const float x = floorf(bw - mx - (float)tw + tro_out * ((float)tw + mx)), y = floorf(bh * 40.0f / 1080.0f);
         const float y0 = (float)(OV_ROWS_H + OVS_H + OVI_H);
         const float c[16] = {
             x / bw * 2.0f - 1.0f, 1.0f - y / bh * 2.0f,
@@ -7414,7 +7505,6 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
             0.0f, y0 / (float)OV_H, (float)tw / (float)OV_W, (y0 + (float)th) / (float)OV_H };
         cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, c, 0);
         cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
-        if (msg_y < y + (float)th + (float)pfont * 0.5f) msg_y = y + (float)th + (float)pfont * 0.5f;
     }
     for (int r = 0; r < 2; r++) {
         if (!item[r] || !w[r]) continue;
