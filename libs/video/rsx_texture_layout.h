@@ -237,6 +237,27 @@ void rsx_texture_component_remap(u32 control1, u32 rsx_fmt, u8 out[4]);
  * disagree about it. */
 int rsx_texture_argb_is_rgba(void);
 
+/* Whether a texture of this format byte (LN/UN flags or not) can be read from a
+ * surface the RSX drew: not a block-compressed one. The RSX has no compressed
+ * colour or depth surface format, so a DXT texture at the offset of a surface a
+ * backend still holds is an image a title loaded there since, in memory the
+ * surface no longer has. */
+static inline int rsx_texture_can_be_surface(u32 format)
+{
+    const u32 base = format & 0x9Fu;
+    return !(base >= 0x86u && base <= 0x88u);
+}
+
+/* The colour formats rsx_texture_decode unpacks to RGBA8 beside A8R8G8B8: the
+ * packed 16-bit ones and D8R8G8B8. */
+static inline int rsx_texture_is_packed_colour(u32 format)
+{
+    switch (format & 0x9Fu) {
+    case 0x82: case 0x83: case 0x84: case 0x97: case 0x9D: case 0x9E: return 1;
+    default: return 0;
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif
