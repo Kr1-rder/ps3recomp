@@ -21,6 +21,8 @@
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_settings.h"
 #include "rsx_kept.h"
+#include "rsx_lit_share.h"
+#include "ps3emu/cpu_place.h"
 #include "rsx_fsr1.h"
 #include "rsx_smaa.h"
 #include "ps3emu/thread_name.h"
@@ -89,7 +91,7 @@ static unsigned s_bufs = 2;
  * ~1.5 M a frame with EDGE culling its triangles on the SPUs and ~2.5 M without; past the end a
  * batch falls to the CPU's conversion (ib_full_note), which at that rate cost two thirds of a
  * core and dropped most of the frame's geometry (2 M, the old size, went black). */
-#define VP_MAX_INDICES  (1u << 22)
+#define VP_MAX_INDICES  (1u << 23)   /* 4M ran out in God of War: Ascension's TEM775 */
 #define MAX_DRAWS        16384  /* per-frame draw records. 2048 was sized
                                  * from God of War HD's worst case (~1841):
                                  * God of War: Ascension's first level needs
@@ -345,9 +347,9 @@ static u64 s_res_retire;
 static u32 s_res_retire_frames;
 
 /* The vertex pass (phase 2b.1 of the God of War: Ascension port): see "The vertex pass" below. */
-#define VPT_SEGS 8192u                      /* a batch's lit segments: 32 bytes each in its table */
+#define VPT_SEGS 16384u                     /* a batch's lit segments (MAX_DRAWS): 32 bytes each in its table */
 #define VPT_SEGB (VPT_SEGS * 32u)
-#define VPT_HALF (VPT_SEGB + (4u << 20))   /* then the records */
+#define VPT_HALF (VPT_SEGB + (8u << 20))   /* then the records */
 static struct {
     const char* hlsl;
     u32 stride, stride2, max_rec;           /* stride2: a second layout's, or 0 */
@@ -370,6 +372,16 @@ static struct {
     LONG last_seq;
     int last_ok;
 } s_vpass;
+/* The batch's lit copies of kept blocks, for its later draws of the same ones (rsx_lit_share.h). VTX_LIT_SHARE=0:
+ * a copy a draw, as before. */
+static rsx_lit_share s_lit_share;
+static unsigned long long s_lit_shared;     /* draws that read an earlier draw's copy */
+static int lit_share_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("VTX_LIT_SHARE"); on = !(e && e[0] == '0'); }
+    return on;
+}
 static void vpass_submit(u32 fi);
 static void vpass_reset(void);
 static void vpass_check_read(void);
@@ -5733,7 +5745,8 @@ static int d3d12_show_fps(void)
  * processors are, video memory and RAM, the frame rate and frame times, a graph of the last frames'
  * times, the GPU and CPU, how the picture is made, and a line of the game's own.
  * - CPU: the whole machine.
- * - PPU, SPU, RSX: the host threads the runtime names "ppu main"; "spurs ..."
+ * - PPU, SPU, RSX: the host threads the runtime names "ppu main", less what its port says it spent
+ *   polling (rsx_d3d12_backend_overlay_ppu_wait: a wait that spins is CPU time, not work); "spurs ..."
  *   and "spu ..." (six of them make 100%, as the PS3's six SPUs); "frame
  *   clock" (the FIFO walk, the recording and the present). A thread of its own
  *   samples their CPU times every half second.
@@ -5750,6 +5763,8 @@ static volatile LONG s_ovs_vram_mb, s_ovs_ram_mb, s_ovs_ram_total_mb;   /* from 
 static int (*s_ovs_line)(char* out, int max);   /* the game's line at the panel's foot */
 
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max)) { s_ovs_line = fn; }
+static unsigned long long (*s_ovs_ppu_wait)(void);   /* the PPU main thread's waits that cost CPU time, 100 ns units so far */
+void rsx_d3d12_backend_overlay_ppu_wait(unsigned long long (*fn)(void)) { s_ovs_ppu_wait = fn; }
 static int ovs_on(void) { return d3d12_show_fps() >= 2; }        /* a panel: either */
 static int ovs_stats_on(void) { return d3d12_show_fps() == 3; }  /* the stats panel */
 
@@ -5774,6 +5789,47 @@ static int ovs_group(HANDLE h)
     return 0;
 }
 
+/* A stretch of 5 s under 45 frames a second (three quarters of the rate where a cap or frame generation holds it), in
+ * the log with what was busy: a report then says where the game was slow and which side it was on. The first 200 a
+ * session, while a panel is on. fallback: draws of kept blocks that went to the CPU's conversion. */
+static unsigned long long s_kept_fills;
+static volatile LONG s_ovs_presents;                /* counted while a panel is on */
+static double ovs_slow_limit(void)
+{
+    const double cap = atof(ps3_settings_str("display", "frame_cap", NULL, "0"));
+    if (cap >= 10.0 && cap < 60.0) return cap * 0.75;
+    return rsx_d3d12_backend_generating() ? 0.0 : 45.0;   /* held at a rate the port picks: not judged */
+}
+static void ovs_slow_note(const double pct[4])
+{
+    static int n, said;
+    static double gpu, sum[4], limit;
+    static unsigned long long fills0;
+    static ULONGLONG t0;
+    static LONG presents0;
+    if (!ovs_on()) { t0 = 0; return; }
+    const ULONGLONG t = GetTickCount64();
+    if (t0) {
+        gpu += s_ovs_gpu;
+        for (int i = 0; i < 4; i++) sum[i] += pct[i];
+        if (++n < 10) return;
+        const double fps = (double)(ULONG)(s_ovs_presents - presents0) * 1000.0 / (double)(t > t0 ? t - t0 : 1);
+        if (presents0 && fps < limit && said < 200) {     /* not before the first picture */
+            said++;
+            fprintf(stderr, "[slow] 5 s at %.1f frames a second: CPU %.0f%%, PPU %.0f%%, SPU %.0f%%, RSX %.0f%%, GPU"
+                            " %.0f%%; %llu draws fell back to the CPU%c", fps, sum[0] / n, sum[1] / n, sum[2] / n,
+                    sum[3] / n, gpu / n, s_kept_fills - fills0, 10);
+        }
+    }
+    n = 0;
+    gpu = 0.0;
+    memset(sum, 0, sizeof sum);
+    limit = ovs_slow_limit();
+    fills0 = s_kept_fills;
+    presents0 = s_ovs_presents;
+    t0 = t;
+}
+
 /* The PPU, SPU and RSX threads, found by a snapshot of the system's threads every
  * OVS_FIND ticks: on a desktop with a browser open that snapshot holds thousands of
  * threads, and taken every half second it cost ~16% of a core. Their handles stay open
@@ -5791,6 +5847,7 @@ static DWORD WINAPI ovs_sampler(LPVOID arg)
     const DWORD pid = GetCurrentProcessId();
     FILETIME c, e, k, u;
     ULONGLONG wall0 = GetTickCount64();
+    unsigned long long wait0 = s_ovs_ppu_wait ? s_ovs_ppu_wait() : 0;
     FILETIME si0, sk0, su0;
     GetSystemTimes(&si0, &sk0, &su0);
     for (;; tick++) {
@@ -5845,11 +5902,17 @@ static DWORD WINAPI ovs_sampler(LPVOID arg)
         }
         const ULONGLONG wall = GetTickCount64();
         const double win = (double)(wall - wall0) * 1e4;   /* 100 ns units */
+        if (s_ovs_ppu_wait) {
+            const unsigned long long w = s_ovs_ppu_wait(), dw = w - wait0;
+            d[1] = d[1] > dw ? d[1] - dw : 0;
+            wait0 = w;
+        }
         if (win > 0) {
             const double pct[4] = { machine, (double)d[1] * 100.0 / win, (double)d[2] * 100.0 / (win * 6.0),
                                     (double)(d[3] > d[4] ? d[3] : d[4]) * 100.0 / win };   /* the busier RSX thread */
             for (int i = 0; i < 4; i++)
                 InterlockedExchange(&s_ovs_pct[i], (LONG)((pct[i] < 0 ? 0 : pct[i] > 100 ? 100 : pct[i]) * 10.0 + 0.5));
+            ovs_slow_note(pct);
         }
         wall0 = wall;
         MEMORYSTATUSEX ms;
@@ -5874,6 +5937,7 @@ static void ovs_present(void)
     static double t_last, t_win;
     static int frames;
     const double now = perf_now();
+    InterlockedIncrement(&s_ovs_presents);
     if (t_last > 0.0) {
         s_ovs_ft[s_ovs_ft_i] = (float)((now - t_last) * 1000.0);
         s_ovs_ft_i = (s_ovs_ft_i + 1) % OVS_HIST;
@@ -8102,6 +8166,9 @@ static void menu_mode(const char* v)
 }
 static const char* menu_mode_get(void) { return s_borderless ? "borderless" : "windowed"; }
 
+static void menu_cores(const char* v) { ps3_fast_cores_set(ps3_settings_ieq(v, "on")); }
+static const char* menu_cores_get(void) { return ps3_fast_cores_on() ? "on" : "off"; }
+
 extern int ps3_pad_key_vk(const char* name);   /* libs/input/cellPad.c: a key by its [keyboard] name */
 
 /* The live settings into the menu, and its key: system.menu_key (F1 unless the port's defaults or the file say
@@ -8122,6 +8189,7 @@ static void menu_register(void)
                  menu_shader_hint_get);
     ps3_menu_add("graphics", "cas", "CAS sharpening", k_menu_cas, k_menu_cas_n, 5, "off", menu_cas, menu_cas_get);
     ps3_menu_add("graphics", "deband", "Debanding", k_menu_onoff, NULL, 2, "off", menu_deband, menu_deband_get);
+    ps3_menu_add("system", "fast_cores", "Prefer fast CPU cores", k_menu_onoff, NULL, 2, "off", menu_cores, menu_cores_get);
     ps3_menu_set_hotkey(vk);
     ps3_menu_drawn();
     printf("[D3D12] settings menu: %s opens it%c", k, 10);
@@ -20216,7 +20284,8 @@ static int vr_class(const rsx_state* st)
  *    guest's bytes, read back after the batch, for the vertexes the segment's first batch names
  *    (a copy spans the batch's index range: the vertexes of culled triangles in it are lit only
  *    here, the SPU's arrays keep what they held); VTX_LIT_DRAW=1 draws the lit copies instead.
- * VTX_LIT_MB: the size of a vp_lit half (default 40). */
+ * VTX_LIT_MB: the size of a vp_lit half (by default 160, 80 or 40 by the video memory there is, rsx_lit_half_mb). A
+ *    full one costs far more than its memory: every later draw of the batch is lit and converted on the CPU. */
 #define VPR_POOL 8192u                 /* more than a ring set's jobs in flight */
 typedef struct { volatile LONG seq; u32 key, n, applied, bytes, skin; volatile LONG done; u8 tag[16]; } vpr_head;
 static u8* s_vpr_pool;                 /* VPR_POOL slots: a head, then the record */
@@ -20539,7 +20608,15 @@ static int vpass_build(void)
     }
     cs->lpVtbl->Release(cs);
     if (FAILED(hr)) { fprintf(stderr, "[vtx-lit] the vertex pass's pipeline failed (0x%08lX)%c", hr, 10); return 0; }
-    { const char* e = getenv("VTX_LIT_MB"); u32 mb = e ? (u32)atoi(e) : 40u;
+    { const char* e = getenv("VTX_LIT_MB");
+      u32 mb = e ? (u32)atoi(e) : 0u;
+      if (!e) {
+          DXGI_QUERY_VIDEO_MEMORY_INFO vm;
+          memset(&vm, 0, sizeof vm);
+          if (s_adapter3)
+              s_adapter3->lpVtbl->QueryVideoMemoryInfo(s_adapter3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm);
+          mb = rsx_lit_half_mb(vm.Budget);
+      }
       if (mb < 4) mb = 4;
       if (mb > 512) mb = 512;
       s_vpass.lit_half = mb << 20; }
@@ -20554,6 +20631,12 @@ static int vpass_build(void)
     bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     hr = dev->lpVtbl->CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, NULL,
                                               &IID_ID3D12Resource, (void**)&s_vpass.lit);
+    if (FAILED(hr) && s_vpass.lit_half > (40u << 20)) {   /* no room for that much: the size every card had */
+        s_vpass.lit_half = 40u << 20;
+        bd.Width = 2ull * s_vpass.lit_half;
+        hr = dev->lpVtbl->CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, NULL,
+                                                  &IID_ID3D12Resource, (void**)&s_vpass.lit);
+    }
     if (SUCCEEDED(hr)) {
         hp.Type = D3D12_HEAP_TYPE_UPLOAD;
         bd.Width = 2ull * VPT_HALF;
@@ -20885,6 +20968,17 @@ static void vpass_reset(void)
 {
     s_cb_gen++;                 /* the constant slots: none of the last batch's to share */
     s_cb_next = 0;              /* and its half's slots taken from the first again */
+    {   /* the most a batch has needed, said as it grows by 16 MB: what a report has to show of a scene's size */
+        static u32 most;
+        const u32 step = s_vpass.lit_used >> 24;
+        if (step > most) {
+            most = step;
+            fprintf(stderr, "[vtx-lit] the most so far: %u of %u MB of lit copies, %u segments; %llu draws shared an"
+                            " earlier one's%c", s_vpass.lit_used >> 20, s_vpass.lit_half >> 20, s_vpass.nseg,
+                    s_lit_shared, 10);
+        }
+    }
+    rsx_lit_share_reset(&s_lit_share);
     s_vpass.nseg = 0;
     s_vpass.lit_used = 0;
     s_vpass.rec_used = 0;
@@ -21672,7 +21766,7 @@ static unsigned long long s_kd[KD_N];
 static u32 kept_no(int why) { s_kd[why]++; return 0; }
 
 /* A kept block's bytes in the resident parts, the first time (rsx_kept.h). 0: no room. */
-static unsigned long long s_kept_draws, s_kept_fills;
+static unsigned long long s_kept_draws;
 static int kept_resident(rsx_kept* k)
 {
     if (s_res_retiring) return 0;   /* starting over: not even a block that is there (see render_frame) */
@@ -21829,7 +21923,8 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
     const u32 data = (u32)(at - hdr);
 
     u32 lhdr = 0;
-    int lit = 0;
+    int lit = 0, share = 0;
+    rsx_lit_key key;
     if (k->skin && !s_vpass.set) return kept_no(KD_SKIN_NO_PASS);
     if (k->nverts > 0xFFFFu) return kept_no(KD_BIG);   /* the pass's table: the count in a word's low half */
     if (s_vpass.set && (k->stride == s_vpass.stride || k->skin)) {
@@ -21839,6 +21934,27 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
         if (h->applied) return kept_no(KD_APPLIED);
         if (!vpass_build()) return kept_no(KD_PASS);
         if ((k->skin != 0) != (h->skin != 0)) return kept_no(KD_SKIN_DIFF);
+        if (!na && lit_share_on()) {   /* nothing of the draw's own in the copy: an earlier draw's will do */
+            memset(&key, 0, sizeof key);
+            key.block = k; key.io = io; key.seq = (u32)seq;
+            key.res_vb = k->res_vb; key.res_gen = k->res_gen; key.nverts = k->nverts;
+            for (int j = 0; j < 16; j++) key.rel[j] = RSX_LIT_SHARE_NONE;
+            for (int j = 0; j < nb; j++) key.rel[bslot[j]] = bd[j];
+            u32 shdr, slhdr;
+            if (rsx_lit_share_find(&s_lit_share, &key, &shdr, &slhdr)) {
+                VPRawSeg* sg = &s_seg[s_seg_n++];
+                sg->ib_first = (2u - par) * VP_MAX_INDICES + k->res_ib + first;
+                sg->count    = count;
+                sg->hdr      = shdr;
+                sg->lo = lo; sg->hi = hi;
+                sg->lit = 1; sg->lhdr = slhdr;
+                s_raw_run_valid = 0;
+                s_kept_draws++;
+                s_lit_shared++;
+                return count;
+            }
+            share = 1;
+        }
         u8* tab = s_vpass.tab_mapped + (size_t)par * VPT_HALF;
         u32 rec_off;
         if (s_vpass.last_ok && s_vpass.last_key == h->key && s_vpass.last_seq == seq) {
@@ -21860,6 +21976,7 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
         s_vpass.nseg++;
         s_vpass.lit_used = lhdr + need;
         lit = 1;
+        if (share) rsx_lit_share_add(&s_lit_share, &key, (u32)hdr, lhdr);
         if (s_vs_on > 0) { s_vs.lit_segs++; s_vs.lit_verts += k->nverts; }
     }
     u8* base = (u8*)s_d3d.vp_vb_mapped + (u64)par * MAX_VERTICES * VP_VERT_STRIDE;
@@ -23457,6 +23574,7 @@ static DWORD WINAPI rt_main(LPVOID arg)
 {
     (void)arg;
     ps3_thread_name("rsx render");
+    ps3_fast_core_thread("rsx render");
     LONG done = 0;
     u32 stall = 0;   /* records published when a pass could not go on (a pipeline being built) */
     for (;;) {
