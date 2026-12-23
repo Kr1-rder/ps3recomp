@@ -112,6 +112,44 @@ static ppu_thread_info* find_thread(uint64_t thread_id)
     return t;
 }
 
+/* Guest stacks of threads that are gone. vm_stack_allocate only moves forward through a 240 MB region, so without
+ * this a title that keeps starting short-lived threads ends up with CELL_ENOMEM from sys_ppu_thread_create. A stack
+ * goes back when its slot does, and is handed out again for the same size. Both under the table lock. At most
+ * PPU_THREAD_MAX stacks are live at once, so the list only fills when a title uses many different sizes; a stack that
+ * does not fit is left behind, as all of them were before. */
+#define STACK_POOL_MAX  (4 * PPU_THREAD_MAX)
+static struct { uint32_t addr, size; } s_stack_pool[STACK_POOL_MAX];
+static int s_stack_pool_n = 0;
+
+static uint32_t stack_take(uint32_t size)
+{
+    for (int i = s_stack_pool_n - 1; i >= 0; i--) {
+        if (s_stack_pool[i].size != size) continue;
+        const uint32_t addr = s_stack_pool[i].addr;
+        s_stack_pool[i] = s_stack_pool[--s_stack_pool_n];
+        memset(vm_to_host(addr), 0, size);      /* a new stack reads as zero, as a fresh one does */
+        return addr;
+    }
+    return vm_stack_allocate(&g_vm_stack_alloc, size);
+}
+
+static void stack_give(uint32_t addr, uint32_t size)
+{
+    if (!addr || s_stack_pool_n >= STACK_POOL_MAX) return;
+    s_stack_pool[s_stack_pool_n].addr = addr;
+    s_stack_pool[s_stack_pool_n].size = size;
+    s_stack_pool_n++;
+}
+
+/* The slot's last step: from here a new sys_ppu_thread_create may take it. Must be called under the table lock, when
+ * neither the host thread nor a joiner uses the slot any more. */
+static void free_slot(ppu_thread_info* t)
+{
+    stack_give(t->stack_addr, t->stack_size);
+    t->stack_addr = 0;
+    t->state = PPU_THREAD_STATE_FREE;
+}
+
 /* ---------------------------------------------------------------------------
  * Priority at thread start (PS3_PRIO_START=1, off by default)
  *
@@ -261,7 +299,7 @@ static void* ppu_host_thread_proc(void* param)
         pthread_mutex_destroy(&info->finish_mutex);
         pthread_cond_destroy(&info->finish_cond);
 #endif
-        info->state = PPU_THREAD_STATE_FREE;
+        free_slot(info);
         table_unlock();
 #ifdef _WIN32
         return 0;
@@ -270,17 +308,19 @@ static void* ppu_host_thread_proc(void* param)
 #endif
     }
     info->state = PPU_THREAD_STATE_FINISHED;
-    table_unlock();
 
-    /* Signal anyone waiting for join */
+    /* Signal anyone waiting for join, still under the table lock: join and detach free the slot under that lock, so
+     * this must be the last use of `info` and nothing may free it in between. */
 #ifdef _WIN32
     SetEvent(info->finish_event);
+    table_unlock();
     return 0;
 #else
     pthread_mutex_lock(&info->finish_mutex);
     info->finished = 1;
     pthread_cond_signal(&info->finish_cond);
     pthread_mutex_unlock(&info->finish_mutex);
+    table_unlock();
     return NULL;
 #endif
 }
@@ -485,7 +525,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     memset(t, 0, sizeof(*t));
 
     /* Allocate guest stack */
-    uint32_t stack_addr = vm_stack_allocate(&g_vm_stack_alloc, stack_size);
+    uint32_t stack_addr = stack_take(stack_size);
     if (stack_addr == 0) {
         table_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
@@ -589,7 +629,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
                                   (unsigned (__stdcall*)(void*))ppu_host_thread_proc, t,
                                   _initflag, (unsigned*)&t->host_tid);
     if (t->host_thread == NULL) {
-        t->state = PPU_THREAD_STATE_FREE;
+        free_slot(t);
         CloseHandle(t->finish_event);
         table_unlock();
         return (int64_t)(int32_t)CELL_EAGAIN;
@@ -634,7 +674,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
         }
     }
     if (rc != 0) {
-        t->state = PPU_THREAD_STATE_FREE;
+        free_slot(t);
         pthread_mutex_destroy(&t->finish_mutex);
         pthread_cond_destroy(&t->finish_cond);
         table_unlock();
@@ -661,9 +701,19 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
     fprintf(stderr, "[SYS] sys_ppu_thread_exit(tid=%llu status=%llu)\n",
             (unsigned long long)tid, (unsigned long long)status);
 
+    /* A thread that unwinds below ends in ppu_host_thread_proc, which marks it finished and wakes the joiner as its
+     * last step. Doing that here already let a joiner (or a detach) free the slot while this thread still had its
+     * epilogue to run on it: the epilogue then marked the freed slot FINISHED, which lost it for good, or did so to
+     * the new thread that had taken it. An interrupt handler is the exception: its thread proc runs it again. */
+    static int allow = -1;
+    if (allow < 0) allow = getenv("PS3_NO_THREAD_EXIT_UNWIND") ? 0 : 1;
+    extern int ps3_intr_is_handler(unsigned long long);
+    const int unwinds = allow && s_exit_armed && !ps3_intr_is_handler(tid);
+
     table_lock();
     ppu_thread_info* t = find_thread(tid);
-    if (t) {
+    if (t && unwinds) t->ctx.gpr[3] = status;   /* the epilogue's exit status; `ctx` can be a callback's */
+    if (t && !unwinds) {
         t->exit_status = (int64_t)status;
         /* A non-joinable host thread frees its slot in ppu_host_thread_proc, right after the
          * unwind below (freeing it here let a new thread take the slot while this one still ran its epilogue).
@@ -684,11 +734,7 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
 
     /* Hardware never returns from this. Unwind to the thread proc so the guest
      * cannot keep running past its own exit. */
-    {
-        static int allow = -1;
-        if (allow < 0) allow = getenv("PS3_NO_THREAD_EXIT_UNWIND") ? 0 : 1;
-        if (allow && s_exit_armed) { s_exit_armed = 0; longjmp(s_exit_jmp, 1); }
-    }
+    if (allow && s_exit_armed) { s_exit_armed = 0; longjmp(s_exit_jmp, 1); }
     return CELL_OK;
 }
 
@@ -777,7 +823,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
     pthread_mutex_destroy(&t->finish_mutex);
     pthread_cond_destroy(&t->finish_cond);
 #endif
-    t->state = PPU_THREAD_STATE_FREE;
+    free_slot(t);
     table_unlock();
 
     return CELL_OK;
@@ -799,6 +845,11 @@ int64_t sys_ppu_thread_detach(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
+    if (!t->joinable) {     /* created without the joinable flag, or detached before */
+        table_unlock();
+        return (int64_t)(int32_t)CELL_EINVAL;
+    }
+
     if (t->state == PPU_THREAD_STATE_FINISHED) {
         /* Already finished, free it */
 #ifdef _WIN32
@@ -809,7 +860,7 @@ int64_t sys_ppu_thread_detach(ppu_context* ctx)
         pthread_mutex_destroy(&t->finish_mutex);
         pthread_cond_destroy(&t->finish_cond);
 #endif
-        t->state = PPU_THREAD_STATE_FREE;
+        free_slot(t);
     } else {
         t->state = PPU_THREAD_STATE_DETACHED;
         t->joinable = 0;

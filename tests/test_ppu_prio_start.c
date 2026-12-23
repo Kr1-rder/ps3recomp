@@ -7,7 +7,8 @@
 #include <time.h>
 
 uint8_t* vm_base;
-uint32_t ppu_vm_size = 0x10000;
+#define VM_BYTES 0x02000000u
+uint32_t ppu_vm_size = VM_BYTES;
 /* The few runtime services the thread proc and create call; nothing here replaces the code under test. */
 void ppu_resv_register(ppu_context* c) { (void)c; }
 int ps3_intr_is_handler(unsigned long long tid) { (void)tid; return 0; }
@@ -91,9 +92,9 @@ static void finish_case(void)
 int main(void)
 {
     const int on = getenv("PS3_PRIO_START") != NULL;
-    vm_base = calloc(1, 0x10000); assert(vm_base);
-    g_vm_stack_alloc.next_addr = 0x10000000u;   /* the guest stack region the threads bump-allocate from */
-    g_vm_stack_alloc.region_end = 0xA0000000u;
+    vm_base = calloc(1, VM_BYTES); assert(vm_base);
+    g_vm_stack_alloc.next_addr = 0x10000u;   /* the guest stack region the threads bump-allocate from */
+    g_vm_stack_alloc.region_end = VM_BYTES;
     g_ppu_thread_entry_trampoline = guest_entry;
     ppu_thread_register_main();                 /* main runs at the default priority, 1000 */
 
