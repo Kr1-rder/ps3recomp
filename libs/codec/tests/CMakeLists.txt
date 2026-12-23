@@ -63,6 +63,12 @@ foreach(c avc mpeg2)
         ${VDEC_MEDIA}/v.${es} ${VDEC_MEDIA}/ref_${es}.yuv 192 108)
     add_test(NAME vdec_rgba_${c} COMMAND test_vdec_ffmpeg rgba ${c}
         ${VDEC_MEDIA}/v.${es} ${VDEC_MEDIA}/ref_${es}.rgba 192 108)
+    if(UNIX)
+        add_test(NAME vdec_threads_${c} COMMAND test_vdec_ffmpeg threads ${c}
+            ${VDEC_MEDIA}/v.${es} ${VDEC_MEDIA}/ref_${es}.yuv 192 108)
+        set_tests_properties(vdec_threads_${c} PROPERTIES
+            ENVIRONMENT "${VDEC_LIB_ENV}" SKIP_RETURN_CODE 77 FIXTURES_REQUIRED vdec_media)
+    endif()
     # A real stream, with the library switched off, still gets the old path.
     add_test(NAME vdec_disabled_${c} COMMAND test_vdec_ffmpeg stub ${c} ${VDEC_MEDIA}/v.${es})
     set_tests_properties(vdec_disabled_${c} PROPERTIES

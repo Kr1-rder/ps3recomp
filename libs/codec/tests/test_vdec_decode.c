@@ -28,6 +28,10 @@
  *                          has taken the rest; not while pictures wait in the
  *                          queue. MS 0 (drain off) is the control: they stay
  *                          held until EndSeq.
+ *   threads CODEC ES REF W H
+ *                          one thread sends the AUs while another takes the
+ *                          pictures, as a title's player does; every picture
+ *                          must still equal REF, in order (POSIX only).
  * CODEC: avc | mpeg2.
  */
 #include "../cellVdec.c"
@@ -465,9 +469,9 @@ static int mode_idle(int argc, char** argv)
 #endif
     u32 h = open_decoder(codec);
 #ifdef PS3RECOMP_FFMPEG_RUNTIME
-    if (!s_vdec[h].ff && !ps3_ffmpeg_get()) { printf("SKIP: libavcodec not loadable\n"); return 77; }
+    if (!s_open_slot->ff && !ps3_ffmpeg_get()) { printf("SKIP: libavcodec not loadable\n"); return 77; }
 #endif
-    CHECK(s_vdec[h].ff);
+    CHECK(s_open_slot->ff);
 
     /* Every AU, taking each picture as it comes, except after the last one. */
     s_npic = 0;
@@ -479,13 +483,13 @@ static int mode_idle(int argc, char** argv)
     }
     const unsigned wait = ms ? ms * 2 + 200 : 1000;
     VDEC_LOCK();
-    const u32 queued = s_vdec[h].qCount;
+    const u32 queued = s_open_slot->qCount;
     VDEC_UNLOCK();
     CHECK(queued > 0);
     sleep_ms(wait);
     /* Pictures still waiting to be taken: nothing is drained yet. */
     VDEC_LOCK();
-    CHECK(s_vdec[h].qCount == queued && !s_vdec[h].idleDrained);
+    CHECK(s_open_slot->qCount == queued && !s_open_slot->idleDrained);
     VDEC_UNLOCK();
     take_pictures(h, codec, 3);
     const int held = nref - s_npic;
@@ -521,6 +525,61 @@ static int mode_idle(int argc, char** argv)
     return 0;
 }
 
+#ifndef _WIN32
+typedef struct { u32 h, codec; volatile int stop; } Taker;
+
+static void* taker_main(void* arg)
+{
+    Taker* t = (Taker*)arg;
+    for (;;) {
+        const int last = __atomic_load_n(&t->stop, __ATOMIC_ACQUIRE);
+        take_pictures(t->h, t->codec, 3);
+        if (last) return NULL;
+        usleep(200);
+    }
+}
+
+static int mode_threads(int argc, char** argv)
+{
+    CHECK(argc == 7);
+    u32 codec = parse_codec(argv[2]);
+    u32 W = (u32)atoi(argv[5]), H = (u32)atoi(argv[6]);
+    size_t len, rlen;
+    u8* es = read_file(argv[3], &len);
+    u8* ref = read_file(argv[4], &rlen);
+    split(es, len, codec == CELL_VDEC_CODEC_TYPE_AVC);
+    s_frame_size = (size_t)W * H * 3 / 2;
+    int nref = (int)(rlen / s_frame_size);
+    s_frames = (u8*)malloc((size_t)MAX_AU * 2 * s_frame_size);
+    for (int pass = 0; pass < 8; pass++) {
+        u32 h = open_decoder(codec);
+#ifdef PS3RECOMP_FFMPEG_RUNTIME
+        if (!s_open_slot->ff && !ps3_ffmpeg_get()) { printf("SKIP: libavcodec not loadable\n"); return 77; }
+#endif
+        CHECK(s_open_slot->ff);
+        s_npic = 0;
+        s_nmsg = 0;
+        CHECK(cellVdecStartSeq(h) == CELL_OK);
+        Taker t = { h, codec, 0 };
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, taker_main, &t) == 0);
+        for (int i = 0; i < s_nau; i++) {
+            s32 rc;
+            while ((rc = submit(h, es, i)) == (s32)CELL_VDEC_ERROR_BUSY) usleep(100);
+            CHECK(rc == CELL_OK);
+        }
+        CHECK(cellVdecEndSeq(h) == CELL_OK);
+        __atomic_store_n(&t.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(th, NULL);
+        CHECK(s_npic == nref && count_mismatches(ref, nref) == 0);
+        CHECK(count_msgs(CELL_VDEC_MSG_TYPE_PICOUT) == nref);
+        CHECK(cellVdecClose(h) == CELL_OK);
+    }
+    printf("threads: OK\n");
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -532,6 +591,9 @@ int main(int argc, char** argv)
     if (strcmp(mode, "decode") == 0) return mode_decode(argc, argv);
     if (strcmp(mode, "rgba") == 0)   return mode_rgba(argc, argv);
     if (strcmp(mode, "idle") == 0)   return mode_idle(argc, argv);
+#ifndef _WIN32
+    if (strcmp(mode, "threads") == 0) return mode_threads(argc, argv);
+#endif
     printf("unknown mode %s\n", mode);
     return 2;
 }
