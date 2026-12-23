@@ -5205,12 +5205,18 @@ static void pp_tmp_create(void)
  *             with the shadows left alone the frame keeps its brightness and its lit half gains the contrast;
  *   vibrance  the colour away from its luminance by 1 + V * (1 - its saturation): dull colours most, strong ones
  *             (and skin, already saturated) little.
+ * graphics.saturation, brightness and gamma come after them, numbers with 1 for the picture as it is:
+ *   saturation  every colour's distance from its luminance times S (0: black and white);
+ *   brightness  the picture times B: above 1 the brightest parts reach white sooner;
+ *   gamma       the picture to the power 1 / G: above 1 the shadows and middle tones lighter, black and white kept.
  * Bilinear, sharp bilinear and FSR 1 run it in their last pixel shader. AMD FSR runs it on the upscaler's output in
  * place, a compute pass, before the HUD goes on: frame generation's picture without the HUD is that output, so the
  * two stay alike. Off, the shaders are the same as before. */
 static struct {
     float v, k;                    /* V and K above; 0 off */
-    char prefix[2048];             /* the defines and grade(), put before each shader that ends the pass */
+    float s, b, g;                 /* S, B and G above; 1 the picture as it is */
+    int on;                        /* any of them changes the picture */
+    char prefix[3072];             /* the defines and grade(), put before each shader that ends the pass */
     ID3D12RootSignature* root;     /* the compute pass for FSR's output: one UAV */
     ID3D12PipelineState* pso;
 } s_grade;
@@ -5230,6 +5236,10 @@ static const char k_grade_fn[] =
     "  const float s = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));\n"
     "  c = saturate(lerp(l.xxx, c, 1.0 + GRADE_V * (1.0 - saturate(s))));\n"
     "#endif\n"
+    "#if GRADE_SBG\n"
+    "  c = saturate(lerp(dot(c, float3(0.2126, 0.7152, 0.0722)).xxx, c, GRADE_S) * GRADE_B);\n"
+    "  c = pow(c, 1.0 / GRADE_G);\n"
+    "#endif\n"
     "  return c; }\n";
 
 static float grade_level(const char* key, const float lv[5])
@@ -5242,17 +5252,36 @@ static float grade_level(const char* key, const float lv[5])
     return 0.0f;
 }
 
+/* A number from lo to hi; 1, the picture as it is, for anything else. */
+static float grade_number(const char* key, float lo, float hi)
+{
+    const char* v = ps3_settings_str("graphics", key, NULL, "1");
+    char* end = NULL;
+    const float x = (float)strtod(v, &end);
+    if (end != v && !*end && x >= lo && x <= hi) return x;
+    printf("[D3D12] graphics.%s = %s is not a number from %.1f to %.1f; 1%c", key, v, lo, hi, 10);
+    return 1.0f;
+}
+
 static void grade_read(void)
 {
     static const float vib[5] = { 0.0f, 0.2f, 0.4f, 0.6f, 0.9f };
     static const float con[5] = { 0.0f, 0.15f, 0.3f, 0.45f, 0.65f };
     s_grade.v = grade_level("vibrance", vib);
     s_grade.k = grade_level("contrast", con);
+    s_grade.s = grade_number("saturation", 0.0f, 2.0f);
+    s_grade.b = grade_number("brightness", 0.5f, 2.0f);
+    s_grade.g = grade_number("gamma", 0.5f, 2.0f);
     const int on = s_grade.v > 0.0f || s_grade.k > 0.0f;
+    const int sbg = s_grade.s != 1.0f || s_grade.b != 1.0f || s_grade.g != 1.0f;
+    s_grade.on = on || sbg;
     snprintf(s_grade.prefix, sizeof s_grade.prefix,
-             "#define GRADE_ON %d\n#define GRADE_V %.4f\n#define GRADE_K %.4f\n#define GRADE_P 0.3\n%s",
-             on, s_grade.v, s_grade.k, k_grade_fn);
+             "#define GRADE_ON %d\n#define GRADE_V %.4f\n#define GRADE_K %.4f\n#define GRADE_P 0.3\n"
+             "#define GRADE_SBG %d\n#define GRADE_S %.4f\n#define GRADE_B %.4f\n#define GRADE_G %.4f\n%s",
+             on, s_grade.v, s_grade.k, sbg, s_grade.s, s_grade.b, s_grade.g, k_grade_fn);
     if (on) printf("[D3D12] colour grade: vibrance %.2f, contrast %.2f%c", s_grade.v, s_grade.k, 10);
+    if (sbg) printf("[D3D12] colour grade: saturation %.2f, brightness %.2f, gamma %.2f%c",
+                    s_grade.s, s_grade.b, s_grade.g, 10);
 }
 
 /* body with the grade before it, malloc'd; NULL when out of memory. */
@@ -5272,7 +5301,7 @@ static char* grade_src(const char* body, size_t len, size_t* n)
  * D3D12 hardware has (an option all the same: without it, FSR's picture is not graded, and the log says so). */
 static int grade_init(void)
 {
-    if (!(s_grade.v > 0.0f || s_grade.k > 0.0f)) return 0;
+    if (!s_grade.on) return 0;
     ID3D12Device* dev = s_d3d.device;
     D3D12_FEATURE_DATA_D3D12_OPTIONS o;
     memset(&o, 0, sizeof o);
