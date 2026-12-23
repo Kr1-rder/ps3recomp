@@ -17,6 +17,8 @@
  *                                 system temp directory)
  */
 #include "ppu_fs.cpp"
+#include <atomic>
+#include <thread>
 #ifdef _WIN32
 #  include <windows.h>
 #endif
@@ -128,13 +130,70 @@ int main(int argc, char** argv)
     const uint64_t wrote2 = fs_write(fd, WBUF, 16);
     CHECK(wrote2 == 16, "cellFsWrite right after the read writes 16 bytes");
 
+    /* The size counts bytes written and not yet flushed, and asking for it leaves the position alone. */
+    fs_seek(fd, 512);
+    fs_write(fd, WBUF, 8);
+    const uint64_t size2 = fs_size(fd);
+    CHECK(size2 == 520, "cellFsFstat right after a write: size %llu (want 520)", (unsigned long long)size2);
+    const uint64_t wrote3 = fs_write(fd, WBUF, 8);
+    const uint64_t size3 = fs_size(fd);
+    CHECK(wrote3 == 8 && size3 == 528, "cellFsFstat leaves the position: size %llu after 8 more (want 528)",
+          (unsigned long long)size3);
+
+    /* A seek that cannot be made is an error and moves nothing. */
+    memset(&ctx, 0, sizeof ctx);
+    ctx.gpr[3] = fd; ctx.gpr[4] = (uint64_t)-1; ctx.gpr[5] = 0; ctx.gpr[6] = POSP;
+    cellFsLseek(&ctx);
+    const uint32_t rc_neg = (uint32_t)ctx.gpr[3];
+    memset(&ctx, 0, sizeof ctx);
+    ctx.gpr[3] = fd; ctx.gpr[4] = 0; ctx.gpr[5] = 3; ctx.gpr[6] = POSP;
+    cellFsLseek(&ctx);
+    const uint32_t rc_wh = (uint32_t)ctx.gpr[3];
+    CHECK(rc_neg == 0x80010002u && rc_wh == 0x80010002u, "cellFsLseek to -1, or with whence 3: CELL_EINVAL");
+
+    /* A buffer past the end of guest memory moves nothing; one that crosses it moves what fits. */
+    fs_seek(fd, 0);
+    const uint64_t past = fs_read(fd, sizeof mem + 0x1000, 16);
+    const uint64_t cross = fs_read(fd, sizeof mem - 4, 16);
+    const uint64_t wpast = fs_write(fd, sizeof mem + 0x1000, 16);
+    CHECK(past == 0 && cross == 4 && wpast == 0, "a buffer outside guest memory: read %llu, %llu, wrote %llu (want 0, 4, 0)",
+          (unsigned long long)past, (unsigned long long)cross, (unsigned long long)wpast);
+
+    /* One thread asks for the size over and over while this one reads: every read comes from where the last ended. */
+    {
+        for (int i = 0; i < 256; i++) mem[WBUF + i] = (uint8_t)i;
+        fs_seek(fd, 0);
+        for (int i = 0; i < 64; i++) fs_write(fd, WBUF, 256);
+        fs_seek(fd, 0);
+        std::atomic<bool> stop{false};
+        std::thread asker([&] { while (!stop) { ppu_context c; memset(&c, 0, sizeof c); c.gpr[3] = fd; c.gpr[4] = STATB;
+                                                cellFsFstat(&c); } });
+        int wrong = 0;
+        for (int pass = 0; pass < 200; pass++) {
+            fs_seek(fd, 0);
+            for (int i = 0; i < 1024; i++)
+                if (fs_read(fd, RBUF, 16) != 16 || mem[RBUF] != (uint8_t)(i * 16)) wrong++;
+        }
+        stop = true;
+        asker.join();
+        CHECK(wrong == 0, "reads while another thread stats the fd: %d wrong", wrong);
+    }
+
+    /* Back to the 512 bytes the host file is checked for. */
+    fs_seek(fd, 0);
+    memset(mem + WBUF, 0xAB, 512);
+    fs_write(fd, WBUF, 512);
+    fs_seek(fd, 16);
+    memset(mem + WBUF, 0xCD, 16);
+    fs_write(fd, WBUF, 16);
+
     memset(&ctx, 0, sizeof ctx); ctx.gpr[3] = fd;
     cellFsClose(&ctx);
 
     /* What reached the host file. */
     uint8_t disk[600]; size_t dn = 0;
     if (FILE* f = fopen(host, "rb")) { dn = fread(disk, 1, sizeof disk, f); fclose(f); }
-    CHECK(dn == 512, "host file is %zu bytes (want 512)", dn);
+    CHECK(dn == 600, "host file is %zu bytes or more (want 600)", dn);
     CHECK(dn >= 32 && disk[0] == 0xAB && disk[15] == 0xAB && disk[16] == 0xCD && disk[31] == 0xCD &&
           (dn < 33 || disk[32] == 0xAB),
           "host file: header, then the 16 bytes written after the read at offset 16");
