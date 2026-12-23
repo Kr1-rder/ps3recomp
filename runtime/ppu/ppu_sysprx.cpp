@@ -68,18 +68,10 @@ static void sys_initialize_tls(ppu_context* ctx)
  * lands here) paced the intro at ~1/10th speed: video decoded at <1 fps,
  * the audio preload threshold took forever to fill (movie stayed silent),
  * and every frontend animation timed off it crawled. */
+extern "C" uint64_t lv2_system_time_us(void);   /* syscalls/sys_timer.c */
 static void sys_time_get_system_time(ppu_context* ctx)
 {
-#ifdef _WIN32
-    static LARGE_INTEGER s_freq, s_base;
-    if (!s_freq.QuadPart) { QueryPerformanceFrequency(&s_freq); QueryPerformanceCounter(&s_base); }
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    ctx->gpr[3] = (uint64_t)((now.QuadPart - s_base.QuadPart) * 1000000ull / (uint64_t)s_freq.QuadPart);
-#else
-    /* The same host clock as the timebase (sys_timer.h), so guest code that
-     * mixes mftb and this stays consistent. */
-    ctx->gpr[3] = host_monotonic_ns() / 1000ull;
-#endif
+    ctx->gpr[3] = lv2_system_time_us();     /* the clock lv2 timers expire on too */
 }
 
 /* sys_process_is_stack(u32 addr) -> 1 if addr is in the stack region. We model
