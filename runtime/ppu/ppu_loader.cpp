@@ -1087,6 +1087,10 @@ extern "C" int g_resv_store_active = -1;   /* -1 uninit, 0 off, 1 on */
 extern "C" void ppu_resv_register(ppu_context* c)
 {
     if (g_resv_store_active < 0) g_resv_store_active = getenv("PPU_RESV_STORE") ? 1 : 0;
+    /* A thread table slot is used again and again, and its context with it. One entry per context is enough; one per
+     * thread start made every stwcx walk a list that only grew, and dropped contexts once 128 threads had started. */
+    long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
+    for (long k = 0; k < n; k++) if (g_resv_ctxs[k] == c) return;
     long i = _InterlockedExchangeAdd(&g_resv_ctx_n, 1);
     if (i < PPU_RESV_MAX) g_resv_ctxs[i] = c;
 }
@@ -4087,10 +4091,20 @@ extern "C" void (*g_ppu_thread_entry_trampoline)(ppu_context*);
  * The PRX path (sys_initialize_tls in ppu_sysprx.cpp) has always done this per
  * block; this is the same thing for the static path.
  *
- * ponytail: bump allocator, never freed. A thread's block is dead once it
- * exits, but the 1 MB window holds about 250 page-sized blocks (for a small
- * TLS image) and titles create their threads at boot and keep them. Reuse a
- * free list if a title ever churns threads. */
+ * A host thread holds its block until it ends (tls_block_owner), so the 1 MB
+ * window limits the threads alive at once (about 250 for a small image), not
+ * the threads a session starts. */
+static std::atomic<uint64_t> s_tls_used[4];     /* one bit per 4 KB page-sized block, at most 256 */
+struct tls_block_owner {
+    int block = -1;
+    ~tls_block_owner()
+    {
+        if (block >= 0)
+            s_tls_used[block / 64].fetch_and(~(1ull << (block % 64)), std::memory_order_acq_rel);
+    }
+};
+static thread_local tls_block_owner t_tls_block;
+
 static uint32_t ppu_tls_new_block(void)
 {
     if (!g_tls_memsz) return 0;                 /* no PT_TLS: nothing to copy */
@@ -4098,20 +4112,26 @@ static uint32_t ppu_tls_new_block(void)
      * (the guest addresses TLS as r13 - 0x7000 + off with off < memsz), not
      * storage: counting the 0x7000 in the size made every block 0x8000, so the
      * 1 MB window held 31 threads and the 32nd onwards shared the main block. */
-    uint32_t total = (g_tls_memsz + 0xFFFu) & ~0xFFFu;
+    const uint32_t total = (g_tls_memsz + 0xFFFu) & ~0xFFFu;
     uint32_t lim   = 0x11000000u;               /* same bound the main block uses */
     if (ppu_vm_size && ppu_vm_size < lim) lim = ppu_vm_size;
-    /* Threads are created concurrently, so hand out offsets atomically. */
-    static uint32_t s_bump = 0;
-    uint32_t off  = __atomic_fetch_add(&s_bump, total, __ATOMIC_RELAXED);
-    uint32_t base = PPU_TLS_IMG + total + off;  /* main block occupies the first */
-    if (base + total > lim) {                   /* out of room: share, as before */
+    /* Threads are created concurrently: a block is claimed by setting its bit. */
+    int block = -1;
+    uint32_t base = 0;
+    for (uint32_t i = 0; i < 256 && block < 0; i++) {
+        base = PPU_TLS_IMG + total + i * total; /* main block occupies the first */
+        if ((uint64_t)base + total > lim) break;
+        const uint64_t bit = 1ull << (i % 64);
+        if (!(s_tls_used[i / 64].fetch_or(bit, std::memory_order_acq_rel) & bit)) block = (int)i;
+    }
+    if (block < 0) {                            /* out of room: share, as before */
         static int s_warned = 0;
         if (!__atomic_exchange_n(&s_warned, 1, __ATOMIC_RELAXED))
-            fprintf(stderr, "[ppu] TLS window full after %u thread blocks: later "
-                    "threads share the main thread's TLS\n", (unsigned)(off / total));
+            fprintf(stderr, "[ppu] TLS window full: threads started while it is "
+                    "share the main thread's TLS\n");
         return 0;
     }
+    t_tls_block.block = block;
     if (g_tls_filesz) memcpy(vm_base + base, vm_base + g_tls_vaddr, g_tls_filesz);
     if (g_tls_memsz > g_tls_filesz)
         memset(vm_base + base + g_tls_filesz, 0, g_tls_memsz - g_tls_filesz);
@@ -4121,6 +4141,10 @@ static uint32_t ppu_tls_new_block(void)
 static void ppu_thread_entry_trampoline(ppu_context* ctx)
 {
     uint32_t code = 0, toc = 0;
+    /* An interrupt handler enters here once per interrupt on one host thread, and sys_ppu_thread_exit jumps out past
+     * the calls it is nested in, which then never count themselves down again. */
+    g_dispatch_depth = 0;
+    g_vcall_sp = 0;
     ppu_opd_resolve((uint32_t)ctx->cia, &code, &toc);
     if (toc) ctx->gpr[2] = toc;
     if (!ctx->gpr[13]) { uint32_t tp = ppu_tls_new_block();
@@ -4240,6 +4264,14 @@ static uint32_t ppu_cb_stack_sp(const ppu_context* active)
     return (s_hi - 0x100) & ~0xFu;
 }
 
+/* A callback runs on the thread that asked for it, so it sees that thread's
+ * thread-local storage. Only a host thread with no guest thread behind it
+ * (the vblank ticker) uses the main thread's. */
+static uint64_t ppu_cb_tls(const ppu_context* active)
+{
+    return active && active->gpr[13] ? active->gpr[13] : PPU_TLS_TP;
+}
+
 extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
                                    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
@@ -4270,7 +4302,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
     ctx.gpr[2]  = toc;
     ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
     ctx.gpr[7]  = a4; ctx.gpr[8] = a5; ctx.gpr[9] = a6; ctx.gpr[10] = a7;
-    ctx.gpr[13] = PPU_TLS_TP;
+    ctx.gpr[13] = ppu_cb_tls(g_active_ctx);
     ctx.cia     = code;
     /* Save/restore g_active_ctx: this scratch ctx lives on the stack, so leaving
      * g_active_ctx pointing at it after we return leaves a DANGLING pointer once the
@@ -4312,7 +4344,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
     ctx.gpr[2]  = toc;
     ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
     ctx.gpr[7]  = a4; ctx.gpr[8] = a5; ctx.gpr[9] = a6; ctx.gpr[10] = a7;
-    ctx.gpr[13] = PPU_TLS_TP;
+    ctx.gpr[13] = ppu_cb_tls(g_active_ctx);
     ctx.cia     = code;
     /* Save/restore g_active_ctx (see ppu_guest_call): the scratch ctx is stack-local,
      * so a dangling g_active_ctx after return corrupts the crash handler / diagnostics. */
