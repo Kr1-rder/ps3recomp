@@ -593,10 +593,16 @@ static void audio_backend_shutdown(void)
     }
 }
 
-/* A lost device's errors: the mixing thread opens the default one again. */
+/* A lost device's errors: the mixing thread opens the default one again. RESOURCES_INVALIDATED is what a stream
+ * gets when Windows takes its resources back (sleep, a format change) with the device still there; unanswered, the
+ * game stayed silent until its next start. */
+#ifndef AUDCLNT_E_RESOURCES_INVALIDATED
+#define AUDCLNT_E_RESOURCES_INVALIDATED ((HRESULT)0x88890026L)
+#endif
 static void wasapi_note_error(HRESULT hr)
 {
-    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING)
+    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+        hr == AUDCLNT_E_RESOURCES_INVALIDATED)
         InterlockedExchange(&s_wasapi_reopen, 1);
 }
 
