@@ -34,6 +34,15 @@ int main(void)
 #endif
     ps3_fast_cores_set(0);
     CHECK(ps3_fast_cores_on() == 0);
+    ps3_fast_core_spu_thread("test spu");
+    CHECK(ps3_spu_fast_cores_on() == 0);           /* off unless asked for, and apart from the other */
+    ps3_spu_fast_cores_set(1);
+#ifdef _WIN32
+    CHECK(ps3_spu_fast_cores_on() == 1);
+#endif
+    CHECK(ps3_fast_cores_on() == 0);
+    ps3_spu_fast_cores_set(0);
+    CHECK(ps3_spu_fast_cores_on() == 0);
     printf("test_cpu_place: %s\n", s_bad ? "failed" : "ok");
     return s_bad != 0;
 }

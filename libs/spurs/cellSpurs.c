@@ -2460,10 +2460,15 @@ static void spurs_lane_mmcss(struct SpursPmSlot* slot)
 }
 #endif
 
+/* Called on each worker's thread as it starts, with its SPU and whether it is a SPURS_LANE one: the
+ * port's say on where it runs (ps3emu/cpu_place.h). */
+void (*g_spurs_worker_hook)(unsigned spu, int lane) = NULL;
+
 static DWORD WINAPI spurs_pm_worker(LPVOID p)
 {
     struct SpursPmSlot* slot = (struct SpursPmSlot*)p;
     ps3_thread_name("spurs pm");
+    if (g_spurs_worker_hook) g_spurs_worker_hook(slot->spu_num, slot->lane);
     struct SpursInst* si = slot->instance;
 #ifdef _WIN32
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
