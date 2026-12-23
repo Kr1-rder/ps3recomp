@@ -2699,6 +2699,23 @@ static int spurs_reserved_away(u32 wid, u32 sn, int lane)
     return sn == s_res_sn && wid != s_res_wid && !s_workloads[wid].lent;
 }
 
+/* The workloads a PPU thread stands still for right now, a bit each (1 << wid), for the next us
+ * microseconds: until then each outweighs every other on the SPUs the title lets it run on. Its ready
+ * count, its maximum contention and priority 0 hold as before, so it takes no SPU it did not ask for.
+ * The time limit ends it by itself when the waiting thread goes on, which tells nobody. */
+static volatile u32 s_prefer_wids;
+static volatile u64 s_prefer_until;
+void spurs_prefer_workloads(uint32_t wids, uint32_t us)
+{
+    __atomic_store_n(&s_prefer_until, wid_prof_now_ns() + (u64)us * 1000u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_prefer_wids, us ? wids : 0, __ATOMIC_RELEASE);
+}
+static int spurs_preferred(u32 wid)
+{
+    return ((__atomic_load_n(&s_prefer_wids, __ATOMIC_ACQUIRE) >> wid) & 1u) &&
+           wid_prof_now_ns() < __atomic_load_n(&s_prefer_until, __ATOMIC_RELAXED);
+}
+
 static u32 spurs_claim(const struct SpursInst* si, u32 wid, u32 sn, int lane, u32 enabled,
                        u32 contention, u32 last_wid, int* asked)
 {
@@ -2724,7 +2741,9 @@ static u32 spurs_claim(const struct SpursInst* si, u32 wid, u32 sn, int lane, u3
     const int signal = (vm_read16(ea + wkl_signal_off(wid)) & wkl_signal_bit(wid)) != 0;
     const int flagged = vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid && vm_read32(ea + SPURS_WKL_FLAG_WORD) == 0;
     *asked = flagged || signal || ready > contention;
-    return ((0x10u - prio) << 4) | (wid == last_wid ? 4u : 0u);
+    /* a preferred one just above priority 1, the title's strongest, and below spurs_pick's asked bit */
+    const u32 weight = sn != s_res_sn && spurs_preferred(wid) ? 0xF8u : (0x10u - prio) << 4;
+    return weight | (wid == last_wid ? 4u : 0u);
 }
 
 /* The next workload for an idle slot, chosen as the SPURS kernel chooses
