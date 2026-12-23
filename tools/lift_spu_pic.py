@@ -231,9 +231,8 @@ def main():
         if key in by_content:
             p = by_content[key]
             p["eas"].append(ea)
-            for e in entries:
-                if e not in p["entries"]:
-                    sys.exit(f"0x{ea:X}: same bytes as 0x{p['eas'][0]:X} but another entry 0x{e:X}")
+            # An entry seen at one EA only (missed_code.py lists them EA by EA) is an entry of the same code.
+            p["entries"] += [e for e in entries if e not in p["entries"]]
             continue
         p = {"eas": [ea], "raw": raw, "entries": entries, "name": f"pic_{ea:08X}",
              "prefix": f"pic_{ea:08X}_", "image": PIC_IMAGE_BASE + len(order)}
