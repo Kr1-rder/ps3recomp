@@ -66,7 +66,6 @@ typedef struct sys_mutex_info {
 
 #ifdef _WIN32
     CRITICAL_SECTION cs;
-    HANDLE           wait_handle;  /* for timed waits */
 #else
     pthread_mutex_t  mtx;
 #endif
