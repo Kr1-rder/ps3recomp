@@ -341,9 +341,7 @@ s32 cellHttpCreateClient(CellHttpClientId* clientId)
         return CELL_HTTP_ERROR_INVALID_PARAMETER;
 
     /* clientId is a raw GUEST effective address (the generic HLE adapter passes
-     * r3 verbatim); translate it before writing or we fault on a host pointer. */
-    CellHttpClientId* clientId_h = GUEST_PTR(clientId, CellHttpClientId*);
-
+     * r3 verbatim), and the id in it is big-endian: vm_write32 does both. */
     for (u32 i = 0; i < CELL_HTTP_MAX_CLIENTS; i++) {
         if (!s_clients[i].in_use) {
             s_clients[i].in_use = 1;
@@ -351,7 +349,7 @@ s32 cellHttpCreateClient(CellHttpClientId* clientId)
             s_clients[i].connect_timeout = 30000000;
             s_clients[i].send_timeout    = 120000000;
             s_clients[i].recv_timeout    = 120000000;
-            *clientId_h = i;
+            vm_write32((u32)(uintptr_t)clientId, i);
             printf("[cellHttp] CreateClient(id=%u)\n", i);
             return CELL_OK;
         }
@@ -465,6 +463,32 @@ s32 cellHttpDestroyTransaction(CellHttpTransId transId)
     return CELL_OK;
 }
 
+/* The request line and headers of a transaction into out[cap]: their length, or -1 when they don't fit. */
+static int http_format_request(const HttpTransSlot* t, u32 body_size, char* out, size_t cap)
+{
+    size_t len = 0;
+#define HTTP_PUT(...) do {                                                    \
+        const int n = snprintf(out + len, cap - len, __VA_ARGS__);            \
+        if (n < 0 || (size_t)n >= cap - len) return -1;                       \
+        len += (size_t)n;                                                     \
+    } while (0)
+
+    HTTP_PUT("%s %s HTTP/1.1\r\nHost: %s\r\n", t->method, t->path, t->hostname);
+
+    /* Content-Length header if body provided or explicitly set */
+    if (body_size > 0)
+        HTTP_PUT("Content-Length: %u\r\n", body_size);
+    else if (t->request_content_length_set)
+        HTTP_PUT("Content-Length: %llu\r\n", (unsigned long long)t->request_content_length);
+
+    for (u32 i = 0; i < t->custom_header_count; i++)
+        HTTP_PUT("%s: %s\r\n", t->custom_headers[i].name, t->custom_headers[i].value);
+
+    HTTP_PUT("\r\n");
+#undef HTTP_PUT
+    return (int)len;
+}
+
 s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
                         u32* sent)
 {
@@ -551,33 +575,14 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     printf("[cellHttp]   Connected to %s:%u\n", t->hostname, t->port);
 
     /* ---- Format HTTP request ---- */
-    char req_buf[4096];
-    int req_len = snprintf(req_buf, sizeof(req_buf),
-                           "%s %s HTTP/1.1\r\n"
-                           "Host: %s\r\n",
-                           t->method, t->path, t->hostname);
-
-    /* Content-Length header if body provided or explicitly set */
-    if (size > 0) {
-        req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                            "Content-Length: %u\r\n", size);
-    } else if (t->request_content_length_set) {
-        req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                            "Content-Length: %llu\r\n",
-                            (unsigned long long)t->request_content_length);
+    char req_buf[4096 + CELL_HTTP_MAX_CUSTOM_HEADERS * sizeof(HttpCustomHeader)];
+    const int req_len = http_format_request(t, size, req_buf, sizeof req_buf);
+    if (req_len < 0) {
+        printf("[cellHttp]   request headers too long\n");
+        http_closesocket(sock);
+        if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
+        return CELL_HTTP_ERROR_NO_BUFFER;
     }
-
-    /* Append custom headers */
-    for (u32 i = 0; i < t->custom_header_count; i++) {
-        req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                            "%s: %s\r\n",
-                            t->custom_headers[i].name,
-                            t->custom_headers[i].value);
-    }
-
-    /* End of headers */
-    req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                        "\r\n");
 
     /* ---- Send header ---- */
     if (http_send_all(sock, req_buf, (u32)req_len) != 0) {
@@ -589,7 +594,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
 
     /* ---- Send body if provided ---- */
     if (buf && size > 0) {
-        if (http_send_all(sock, (const char*)buf, size) != 0) {
+        if (http_send_all(sock, GUEST_PTR(buf, const char*), size) != 0) {
             printf("[cellHttp]   Failed to send request body\n");
             http_closesocket(sock);
             if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
@@ -999,7 +1004,7 @@ s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
     t->custom_header_count++;
 
     printf("[cellHttp] AddRequestHeader(trans=%u, '%s: %s')\n",
-           transId, name, value);
+           transId, h->name, h->value);
     return CELL_OK;
 }
 

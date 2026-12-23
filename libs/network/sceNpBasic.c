@@ -182,6 +182,7 @@ s32 sceNpBasicSendMessageAttachment(const SceNpOnlineId* to,
                                       const void* data, u32 dataSize)
 {
     to = GUEST_PTR(to, const SceNpOnlineId*);
+    subject = GUEST_PTR(subject, const char*);
     (void)data;
     (void)dataSize;
 

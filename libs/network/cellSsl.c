@@ -73,6 +73,7 @@ s32 cellSslCertGetSerialNumber(CellSslCertId certId, u8* serial, u32* serialSize
 
     /* Fake serial number */
     if (vm_read32((u32)(uintptr_t)serialSize) >= 4) {
+        serial = GUEST_PTR(serial, u8*);
         serial[0] = 0x01;
         serial[1] = 0x00;
         serial[2] = 0x00;
@@ -114,6 +115,7 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
 {
     if (!buf || size == 0)
         return (s32)CELL_SSL_ERROR_INVALID_ARG;
+    buf = GUEST_PTR(buf, u8*);
 
 #ifdef _WIN32
     NTSTATUS status = BCryptGenRandom(NULL, buf, size,

@@ -144,6 +144,6 @@ s32 sceNpUtilCmpNpIdInOrder(const void* npId1, const void* npId2, s32* order)
     if (!npId1 || !npId2 || !order)
         return (s32)SCE_NP_UTIL_ERROR_INVALID_ARGUMENT;
 
-    vm_write32((u32)(uintptr_t)order, (u32)memcmp(npId1, npId2, 36));
+    vm_write32((u32)(uintptr_t)order, (u32)memcmp(GUEST_PTR(npId1, const void*), GUEST_PTR(npId2, const void*), 36));
     return CELL_OK;
 }
