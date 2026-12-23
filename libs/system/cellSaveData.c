@@ -710,12 +710,13 @@ static int save_backups_max(void)
     return n;
 }
 
+/* 0, or -1 when there is no such source file, or -2 when the copy itself failed (a full disk, a read error). */
 static int copy_host_file(const char* src, const char* dst)
 {
     FILE* in = fopen(src, "rb");
     if (!in) return -1;
     FILE* out = fopen(dst, "wb");
-    if (!out) { fclose(in); return -1; }
+    if (!out) { fclose(in); return -2; }
     char buf[65536];
     size_t n;
     int failed = 0;
@@ -724,7 +725,7 @@ static int copy_host_file(const char* src, const char* dst)
     if (ferror(in)) failed = 1;
     fclose(in);
     if (fclose(out) != 0) failed = 1;
-    if (failed) return -1;
+    if (failed) return -2;
     /* The copy keeps the file's time. A title can check it: God of War: Ascension's profile (DATFEST) holds the
      * time it was written, and a save whose files have another is refused. With the time of the copy, a backup could
      * not be loaded as it was saved. */
@@ -788,16 +789,31 @@ static int list_subdirs(const char* dir, char (*names)[64], int max)
  * removed. */
 static const char* const k_save_system_files[] = { "PARAM.SFO", "PARAM.PFD" };
 
+/* Every file of a save directory, on the heap (free it). enumerate_save_files returns how many files there are,
+ * not how many it listed, so a fixed array would be read past its end by a save with more files than it holds. */
+static CellSaveDataFileStat* list_save_files(const char* dir, u32* count)
+{
+    *count = 0;
+    const u32 room = enumerate_save_files(dir, NULL, 0);
+    if (!room) return NULL;
+    CellSaveDataFileStat* files = (CellSaveDataFileStat*)calloc(room, sizeof *files);
+    if (!files) return NULL;
+    const u32 n = enumerate_save_files(dir, files, room);
+    *count = n < room ? n : room;
+    return files;
+}
+
 /* Remove a backup directory: the files in it, then the directory. */
 static void remove_backup_dir(const char* dir)
 {
-    CellSaveDataFileStat files[64];
-    const u32 n = enumerate_save_files(dir, files, 64);
+    u32 n;
+    CellSaveDataFileStat* files = list_save_files(dir, &n);
     char p[1200];
     for (u32 i = 0; i < n; i++) {
         snprintf(p, sizeof p, "%s/%s", dir, files[i].fileName);
         remove(p);
     }
+    free(files);
     for (int i = 0; i < 2; i++) {
         snprintf(p, sizeof p, "%s/%s", dir, k_save_system_files[i]);
         remove(p);
@@ -813,9 +829,9 @@ static void save_backup(const char* save_path, const char* dirName)
 {
     const int keep = save_backups_max();
     if (keep <= 0) return;
-    CellSaveDataFileStat files[64];
-    const u32 n = enumerate_save_files(save_path, files, 64);
-    if (!n) return;
+    u32 n;
+    CellSaveDataFileStat* files = list_save_files(save_path, &n);
+    if (!files) return;
 
     char root[1100];
     snprintf(root, sizeof root, "%s_backup/%s", s_save_root, dirName);
@@ -832,17 +848,29 @@ static void save_backup(const char* save_path, const char* dirName)
     for (int k = 2; dir_exists(dst) && k < 100; k++)     /* two saves in one second */
         snprintf(dst, sizeof dst, "%s/%s-%02d", root, stamp, k);
     ensure_dirs(dst);
-    int copied = 0;
+    int copied = 0, failed = 0;
     char from[1200], to[1300];
     for (u32 i = 0; i < n; i++) {
         snprintf(from, sizeof from, "%s/%s", save_path, files[i].fileName);
         snprintf(to, sizeof to, "%s/%s", dst, files[i].fileName);
-        if (copy_host_file(from, to) == 0) copied++;
+        const int rc = copy_host_file(from, to);
+        if (rc == 0) copied++;
+        else if (rc == -2) failed++;
     }
+    free(files);
     for (int i = 0; i < 2; i++) {
         snprintf(from, sizeof from, "%s/%s", save_path, k_save_system_files[i]);
         snprintf(to, sizeof to, "%s/%s", dst, k_save_system_files[i]);
-        if (copy_host_file(from, to) == 0) copied++;
+        const int rc = copy_host_file(from, to);
+        if (rc == 0) copied++;
+        else if (rc == -2) failed++;
+    }
+    /* A copy cut short (a full disk) is worth nothing, and must not push out an older one that is whole. */
+    if (failed || !copied) {
+        printf("[cellSaveData] backup of '%s' FAILED (%d file(s) not copied); the older backups are kept\n",
+               dirName, failed);
+        remove_backup_dir(dst);
+        return;
     }
     printf("[cellSaveData] backup of '%s': %d file(s) to %s\n", dirName, copied, dst);
 
@@ -947,10 +975,10 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 }
 
 /* Write PARAM.SFO as a real binary PSF (layout in ps3_psf.h). The old simplified text file was not a
- * PSF, so RPCS3 and a PS3 rejected the save. */
-static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
+ * PSF, so RPCS3 and a PS3 rejected the save. 0, or -1 when it could not be written. */
+static int write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
 {
-    if (!param) return;
+    if (!param) return 0;
 
     char sfo_path[1024];
     snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
@@ -975,12 +1003,13 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
 
     uint8_t buf[4096];
     size_t n = ps3_psf_build(buf, sizeof buf, dir, title, sub, detail, param->attribute, lp);
-    if (!n) return;
+    if (!n) return -1;
 
     FILE* fp = fopen(sfo_path, "wb");
-    if (!fp) return;
-    fwrite(buf, 1, n, fp);
-    fclose(fp);
+    if (!fp) return -1;
+    int failed = fwrite(buf, 1, n, fp) != n;
+    if (fclose(fp) != 0) failed = 1;
+    return failed ? -1 : 0;
 }
 
 /* Read PARAM.SFO: a binary PSF, or the old simplified text file that earlier builds wrote (existing saves keep
@@ -1166,7 +1195,11 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
         CellSaveDataSystemFileParam params;
         memcpy(&params, statSet.setParam, sizeof(params));
         params.attribute = ps3_bswap32(params.attribute);
-        write_param_sfo(save_path, &params);
+        if (write_param_sfo(save_path, &params) != 0) {
+            printf("[cellSaveData] PARAM.SFO of '%s' could not be written\n", dirName);
+            free(fileList);
+            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+        }
     }
 
     /* Each NEXT callback requests one operation. LAST ends the sequence;
@@ -1686,8 +1719,12 @@ s32 cellSaveDataFixedDelete(CellSaveDataSetList* setList, CellSaveDataSetBuf* se
 
     s32 exc = CELL_SAVEDATA_RET_CANCEL;
     if (option == CELL_SAVEDATA_OPTION_NOCONFIRM || savedata_ask_delete(save_path, directory)) {
+        /* Not the question above: a quit while it is open has nothing to wait for. */
+        __atomic_add_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
         save_backup(save_path, directory);
-        if (remove_save_dir(save_path) == 0) {
+        const int removed = remove_save_dir(save_path) == 0;
+        __atomic_sub_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
+        if (removed) {
             exc = CELL_SAVEDATA_RET_OK;
             printf("[cellSaveData] FixedDelete: '%s' deleted\n", directory);
         } else {
