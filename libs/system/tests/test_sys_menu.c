@@ -280,6 +280,14 @@ static void test_menu(void)
     CHECK(strstr(t, "; kept\n[graphics]\n") != NULL);
     free(t);
 
+    /* a setting changed by a key of its own: applied, written, the rest of the file kept; an unknown one refused */
+    CHECK(ps3_menu_set("display", "mode", "windowed") == 1);
+    t = slurp(s_path);
+    CHECK(ps3_menu_ini_get(t, "display", "mode", val, sizeof val) && !strcmp(val, "windowed"));
+    CHECK(strstr(t, "; kept\n[graphics]\n") != NULL && !s_it[2].dirty);
+    free(t);
+    CHECK(!ps3_menu_set("display", "mode", "sideways") && !ps3_menu_set("display", "none", "on"));
+
     /* the hold after a close ends by itself once HOLD_MAX_MS is past, even with no report from port 0 */
     CHECK(ps3_menu_active() && ps3_menu_state() == 0);
     s_hold_since = now_ms() - HOLD_MAX_MS - 1;

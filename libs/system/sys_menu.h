@@ -61,6 +61,10 @@ unsigned ps3_menu_state(void);
 /* Open, or just closed with keys or buttons still held: the title is handed nothing. One atomic load. */
 int ps3_menu_active(void);
 
+/* A setting of the menu's changed from outside it, by a key of its own: applied at once if it is a live one, and written
+ * to the settings file as closing the menu would. 0: the menu has no such setting, or no such value of it. */
+int ps3_menu_set(const char* section, const char* key, const char* value);
+
 /* What to draw. */
 typedef struct PS3MenuRow {
     char label[64];            /* UTF-8 */

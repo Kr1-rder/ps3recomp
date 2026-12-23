@@ -547,6 +547,30 @@ static void menu_change(int dir)
     if (apply && value) apply(value);
 }
 
+int ps3_menu_set(const char* section, const char* key, const char* value)
+{
+    PS3MenuApply apply = NULL;
+    const char* v = NULL;
+    lock();
+    for (int i = 0; i < s_n && !v; i++) {
+        Item* it = &s_it[i];
+        if (!ps3_settings_ieq(it->section, section) || !ps3_settings_ieq(it->key, key)) continue;
+        for (int j = 0; j < it->n && !v; j++) {
+            if (!ps3_settings_ieq(it->values[j], value)) continue;
+            it->cur = j;
+            it->dirty = 1;
+            apply = it->apply;
+            v = it->values[j];
+            s_rev++;
+        }
+    }
+    unlock();
+    if (!v) return 0;
+    if (apply) apply(v);
+    save_changes();
+    return 1;
+}
+
 int ps3_menu_key(int vk, int repeat)
 {
     if (!s_drawn || !s_hotkey || vk <= 0) return 0;

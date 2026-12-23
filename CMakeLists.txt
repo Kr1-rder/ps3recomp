@@ -35,7 +35,7 @@ endif()
 # ---------------------------------------------------------------------------
 
 # HLE library sources
-file(GLOB_RECURSE HLE_SOURCES
+file(GLOB_RECURSE HLE_SOURCES CONFIGURE_DEPENDS
     "libs/system/*.c"
     "libs/filesystem/*.c"
     "libs/input/*.c"

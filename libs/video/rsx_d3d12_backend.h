@@ -66,6 +66,10 @@ void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max));
  * panel's PPU load leaves out. Called on the panel's thread. Before rsx_d3d12_backend_init. */
 void rsx_d3d12_backend_overlay_ppu_wait(unsigned long long (*fn)(void));
 
+/* A font of the port's for the frame rate panel: a TrueType file in memory, once for each file, before the backend
+ * starts. family: its name, a string that lives as long as the process. Segoe UI without it. */
+void rsx_d3d12_backend_overlay_font(const void* ttf, unsigned size, const wchar_t* family);
+
 /* A trophy's notice at the top centre of the picture for six seconds, after any before it: caption over the
  * trophy's name (both UTF-8), in the colour of grade (1 platinum, 2 gold, 3 silver, 4 bronze), beside its
  * picture icon, w x h straight-alpha RGBA (copied; NULL for none). Any thread; up to eight wait their turn. */
