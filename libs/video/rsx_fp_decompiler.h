@@ -196,6 +196,17 @@ int rsx_fp_apply_alpha_test_buffered(
  * text's last return is not of the shape it rewrites. */
 int rsx_fp_apply_alpha_test_dyn(char* hlsl, u32 out_size);
 
+/* A material's alpha, tested in the colour pass over a depth prepass. God of
+ * War: Ascension tests alpha in its depth prepass only; the colour program
+ * still computes the same alpha and keeps it alive by adding it to the colour
+ * times 1e-4 (the last use before its output alpha is the tone scale). This
+ * finds that instruction by its constant (a packed half) and discards before
+ * it where the alpha is not above 0, when asuint(fp_state.x) bit 12 is on.
+ * Call it before the rewrites that move the program's constants. Returns how
+ * many were added (0: not such a program), -1 when the text has no room. */
+int rsx_fp_apply_kept_alpha_dyn(
+    char* hlsl, u32 out_size, const u8* ucode, u32 max_bytes);
+
 /* Plan one 256-byte-aligned allocation in a fence-retired PS constant ring.
  * Returns 1 when it fits, 0 when the caller must submit/wait/reset first, and
  * -1 when one allocation can never fit. */

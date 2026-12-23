@@ -656,6 +656,46 @@ int main(void)
         check_absent("src_prec_sat_plain_no_neg", hlsl, "-saturate(");
     }
 
+    /* A material's alpha kept alive in the colour (MAD h0.xyz, h1.w, 1e-4 as a
+     * packed half, h0): the text tests it before that instruction, when
+     * fp_state.x bit 12 asks. Another constant, or 1e-4 that scales no single
+     * component, leaves the text as it is; so does a text with no room. */
+    {
+        const u32 mad = OPC(0x04) | (7u << 9) | (1u << 7);
+        const u32 h1_w = T_TEMP | REG(1) | (1u << 8) | (0xFFu << 9);
+        const u32 h1 = T_TEMP | REG(1) | (1u << 8) | SWZ_IDENT;
+        const u32 h0 = T_TEMP | REG(0) | (1u << 8) | SWZ_IDENT;
+        const char* test = "if ((asuint(fp_state.x) & 0x1000u) && !(h[1].w > 0.0)) discard;\n"
+                           "    { float4 _v = (float4)(((h[1]).wwww) * ((fp_constants[0]).xxxx)";
+        u8 prog[32];
+        u32 nk = 0;
+        put_word(prog + 0, mad | END);
+        put_word(prog + 4, h1_w | EXEC_ALWAYS);
+        put_word(prog + 8, T_CONST);
+        put_word(prog + 12, h0);
+        put_word(prog + 16, 0x38D1C000u);
+        put_word(prog + 20, 0); put_word(prog + 24, 0); put_word(prog + 28, 0);
+        rsx_fp_decompile_buffered_state_ex(prog, sizeof(prog), CTRL_16BIT, 0, NULL, hlsl, sizeof(hlsl), &nk);
+        check_absent("kept_alpha_only_when_applied", hlsl, "0x1000u");
+        const int small = rsx_fp_apply_kept_alpha_dyn(hlsl, (u32)strlen(hlsl) + 8u, prog, sizeof(prog));
+        check("kept_alpha_no_room", small == -1 ? "refused" : "applied", "refused");
+        check_absent("kept_alpha_no_room_text", hlsl, "0x1000u");
+        const int one = rsx_fp_apply_kept_alpha_dyn(hlsl, sizeof(hlsl), prog, sizeof(prog));
+        check("kept_alpha_count", one == 1 ? "one" : "not one", "one");
+        check("kept_alpha", hlsl, test);
+
+        put_word(prog + 4, h1 | EXEC_ALWAYS);                         /* h1.xyzw * 1e-4 */
+        rsx_fp_decompile_buffered_state_ex(prog, sizeof(prog), CTRL_16BIT, 0, NULL, hlsl, sizeof(hlsl), &nk);
+        rsx_fp_apply_kept_alpha_dyn(hlsl, sizeof(hlsl), prog, sizeof(prog));
+        check_absent("kept_alpha_not_a_vector", hlsl, "0x1000u");
+
+        put_word(prog + 4, h1_w | EXEC_ALWAYS);
+        put_word(prog + 16, 0x38D1B717u);                             /* 1e-4 as a full float */
+        rsx_fp_decompile_buffered_state_ex(prog, sizeof(prog), CTRL_16BIT, 0, NULL, hlsl, sizeof(hlsl), &nk);
+        rsx_fp_apply_kept_alpha_dyn(hlsl, sizeof(hlsl), prog, sizeof(prog));
+        check_absent("kept_alpha_other_constant", hlsl, "0x1000u");
+    }
+
     printf("\n===========================================\n");
     printf("Results: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

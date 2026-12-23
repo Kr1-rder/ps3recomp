@@ -129,6 +129,30 @@ int main(void)
     assert((r >> 32) == 8);
     vm_base[EA + wkl_ready_off(8)] = 0;
     assert((spurs_kernel_poll(EA, 4, 2) >> 32) == 2);
+    /* A PPU thread stands still for General6: at its next poll an EDGE module gives its SPU
+     * up to it, but not on more SPUs than it asked for or may have, nor where its priority is
+     * 0, nor once the time is up. */
+    vm_base[EA + wkl_ready_off(2)] = 2;                                       /* it has the 2 it wants */
+    spurs_prefer_workloads(1u << 2, 1000000);
+    assert((spurs_kernel_poll(EA, 0, 19) >> 32) == 19);
+    vm_base[EA + wkl_ready_off(2)] = 8;
+    assert((spurs_kernel_poll(EA, 0, 19) >> 32) == 2);
+    assert(spurs_claim(si, 2, 0, 0, en, 6, 19, &asked) == 0);                 /* at its maximum */
+    assert(spurs_claim(si, 2, 6, 0, en, 0, 19, &asked) == 0);                 /* priority 0 on SPU 6 */
+    assert(spurs_claim(si, 2, 0, 0, en, 0, 19, &asked) == 0xF8 && asked);
+    { struct SpursPmSlot* s0 = &si->slots[0];                                 /* and when an SPU comes free */
+      const u8 had = si->active[19];
+      si->active[19] = 1; s0->busy = 0;
+      assert(spurs_pick(si, s0, SPURS_PICK_KICK) && s0->wid == 2);
+      si->active[2]--; si->active[19] = had; s0->wid = 19; }
+    spurs_prefer_workloads(1u << 19, 1000000);
+    assert(spurs_claim(si, 19, 4, 0, en, 0, 31, &asked) == 0);                /* EDGE never on SPU 4 */
+    spurs_prefer_workloads(1u << 2, 0);
+    assert((spurs_kernel_poll(EA, 0, 19) >> 32) == 19);
+    s_prefer_wids = 1u << 2; s_prefer_until = 0;                              /* out of time */
+    assert((spurs_kernel_poll(EA, 0, 19) >> 32) == 19);
+    spurs_prefer_workloads(0, 0);
+    puts("SPURS preferred workload: first where it is asked for and allowed, for its time only PASS");
     /* The job manager drops the EDGE list's ready count: its modules give way
      * (here to General6, still asked for), and with nothing asked the answer
      * is the system service, 0x20. */

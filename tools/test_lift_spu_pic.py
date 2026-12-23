@@ -51,11 +51,13 @@ PIECE = b"".join(struct.pack(">I", w) for w in CODE) + bytes([0x11] * 16) + byte
 
 SEG_VA = 0x00800000
 PIECE_EA = SEG_VA + 0x200
+TWIN_EA = SEG_VA + 0x300        # the same bytes again
 
 
 def ppu_elf():
     seg = bytearray(0x400)
-    seg[PIECE_EA - SEG_VA:PIECE_EA - SEG_VA + len(PIECE)] = PIECE
+    for ea in (PIECE_EA, TWIN_EA):
+        seg[ea - SEG_VA:ea - SEG_VA + len(PIECE)] = PIECE
     phoff, data_off = 0x40, 0x100
     eh = b"\x7fELF" + bytes([2, 2, 1]) + bytes(9)
     eh += struct.pack(">HHIQQQIHHHHHH", 2, 21, 1, 0, phoff, 0, 0, 0x40, 0x38, 1, 0x40, 0, 0)
@@ -103,6 +105,27 @@ with tempfile.TemporaryDirectory(prefix="lift-spu-pic-á-") as tmp:
                     % (PIECE_EA, len(PIECE), IMAGE), reg) is not None,
           "registered under its EA with the whole piece as its span")
     check(not list((tmp / "out").glob("_piece*.elf")), "no temporary ELF is left")
+
+    # Code before the listed entry is lifted only once it is listed too, at either EA that holds the piece.
+    def lifted_starts(listed, out):
+        (tmp / "twin.json").write_text(json.dumps(listed))
+        r = subprocess.run([sys.executable, "-X", "utf8", str(TOOL), "--elf", str(tmp / "ppu.elf"), "--list",
+                            str(tmp / "twin.json"), "--out", str(tmp / out)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        if r.returncode:
+            print(r.stdout, r.stderr)
+            return None, set()
+        man = json.loads((tmp / out / "pic_manifest.json").read_text())
+        text = (tmp / out / man[0]["name"] / "spu_recomp.c").read_text()
+        return man, {int(x, 16) for x in re.findall(r"^void \w*spu_func_([0-9A-F]{8})\(", text, re.M)}
+
+    late = {"ea": hex(PIECE_EA), "size": len(PIECE), "entry": "0x4"}
+    _, at = lifted_starts([late], "late")
+    check(LIFT_BASE + 4 in at and LIFT_BASE not in at, "code before the listed entry has no lift of its own")
+    man, at = lifted_starts([late, dict(late, ea=hex(TWIN_EA), entries=["0x0"])], "twin")
+    check(man is not None and len(man) == 1 and man[0]["entries"] == ["0x4", "0x0"]
+          and man[0]["eas"] == [hex(PIECE_EA), hex(TWIN_EA)] and {LIFT_BASE, LIFT_BASE + 4} <= at,
+          "an entry listed at one EA of two with the same bytes is lifted for both")
 
     if os.name == "nt":
         print("SKIP runtime adoption: fixture requires the POSIX compiler/linker")

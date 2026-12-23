@@ -21,6 +21,8 @@
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_settings.h"
 #include "rsx_kept.h"
+#include "rsx_lit_share.h"
+#include "ps3emu/cpu_place.h"
 #include "rsx_fsr1.h"
 #include "rsx_smaa.h"
 #include "ps3emu/thread_name.h"
@@ -89,7 +91,7 @@ static unsigned s_bufs = 2;
  * ~1.5 M a frame with EDGE culling its triangles on the SPUs and ~2.5 M without; past the end a
  * batch falls to the CPU's conversion (ib_full_note), which at that rate cost two thirds of a
  * core and dropped most of the frame's geometry (2 M, the old size, went black). */
-#define VP_MAX_INDICES  (1u << 22)
+#define VP_MAX_INDICES  (1u << 23)   /* 4M ran out in God of War: Ascension's TEM775 */
 #define MAX_DRAWS        16384  /* per-frame draw records. 2048 was sized
                                  * from God of War HD's worst case (~1841):
                                  * God of War: Ascension's first level needs
@@ -141,7 +143,8 @@ static unsigned s_bufs = 2;
  * a draw binds and sets is read as the program runs, from b1. fp_tcscale[u].w: the unit's
  * view, depth comparison and its function, filter and coordinates (fp_dyn_tex_helpers);
  * fp_state (c17): x the flags (bit 0 the sRGB output; bit 11 the alpha test, bits 8-10 its
- * function, rsx_fp_apply_alpha_test_dyn, against fp_alpha.x), y the ultrawide x factor
+ * function, rsx_fp_apply_alpha_test_dyn, against fp_alpha.x; bit 12 the material's own
+ * alpha, rsx_fp_apply_kept_alpha_dyn), y the ultrawide x factor
  * (1/s_wide, for a target drawn wider, fp_alpha.w < 0), zw the AA sample grid; fp_alpha.w
  * is 1 when the render scale is off. Sign expansion and which units compare depth stay in
  * the text (variants: the comparison's path would double a fetch). The alpha test was one
@@ -345,9 +348,9 @@ static u64 s_res_retire;
 static u32 s_res_retire_frames;
 
 /* The vertex pass (phase 2b.1 of the God of War: Ascension port): see "The vertex pass" below. */
-#define VPT_SEGS 8192u                      /* a batch's lit segments: 32 bytes each in its table */
+#define VPT_SEGS 16384u                     /* a batch's lit segments (MAX_DRAWS): 32 bytes each in its table */
 #define VPT_SEGB (VPT_SEGS * 32u)
-#define VPT_HALF (VPT_SEGB + (4u << 20))   /* then the records */
+#define VPT_HALF (VPT_SEGB + (8u << 20))   /* then the records */
 static struct {
     const char* hlsl;
     u32 stride, stride2, max_rec;           /* stride2: a second layout's, or 0 */
@@ -370,6 +373,16 @@ static struct {
     LONG last_seq;
     int last_ok;
 } s_vpass;
+/* The batch's lit copies of kept blocks, for its later draws of the same ones (rsx_lit_share.h). VTX_LIT_SHARE=0:
+ * a copy a draw, as before. */
+static rsx_lit_share s_lit_share;
+static unsigned long long s_lit_shared;     /* draws that read an earlier draw's copy */
+static int lit_share_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("VTX_LIT_SHARE"); on = !(e && e[0] == '0'); }
+    return on;
+}
 static void vpass_submit(u32 fi);
 static void vpass_reset(void);
 static void vpass_check_read(void);
@@ -5733,7 +5746,8 @@ static int d3d12_show_fps(void)
  * processors are, video memory and RAM, the frame rate and frame times, a graph of the last frames'
  * times, the GPU and CPU, how the picture is made, and a line of the game's own.
  * - CPU: the whole machine.
- * - PPU, SPU, RSX: the host threads the runtime names "ppu main"; "spurs ..."
+ * - PPU, SPU, RSX: the host threads the runtime names "ppu main", less what its port says it spent
+ *   polling (rsx_d3d12_backend_overlay_ppu_wait: a wait that spins is CPU time, not work); "spurs ..."
  *   and "spu ..." (six of them make 100%, as the PS3's six SPUs); "frame
  *   clock" (the FIFO walk, the recording and the present). A thread of its own
  *   samples their CPU times every half second.
@@ -5750,6 +5764,8 @@ static volatile LONG s_ovs_vram_mb, s_ovs_ram_mb, s_ovs_ram_total_mb;   /* from 
 static int (*s_ovs_line)(char* out, int max);   /* the game's line at the panel's foot */
 
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max)) { s_ovs_line = fn; }
+static unsigned long long (*s_ovs_ppu_wait)(void);   /* the PPU main thread's waits that cost CPU time, 100 ns units so far */
+void rsx_d3d12_backend_overlay_ppu_wait(unsigned long long (*fn)(void)) { s_ovs_ppu_wait = fn; }
 static int ovs_on(void) { return d3d12_show_fps() >= 2; }        /* a panel: either */
 static int ovs_stats_on(void) { return d3d12_show_fps() == 3; }  /* the stats panel */
 
@@ -5774,6 +5790,47 @@ static int ovs_group(HANDLE h)
     return 0;
 }
 
+/* A stretch of 5 s under 45 frames a second (three quarters of the rate where a cap or frame generation holds it), in
+ * the log with what was busy: a report then says where the game was slow and which side it was on. The first 200 a
+ * session, while a panel is on. fallback: draws of kept blocks that went to the CPU's conversion. */
+static unsigned long long s_kept_fills;
+static volatile LONG s_ovs_presents;                /* counted while a panel is on */
+static double ovs_slow_limit(void)
+{
+    const double cap = atof(ps3_settings_str("display", "frame_cap", NULL, "0"));
+    if (cap >= 10.0 && cap < 60.0) return cap * 0.75;
+    return rsx_d3d12_backend_generating() ? 0.0 : 45.0;   /* held at a rate the port picks: not judged */
+}
+static void ovs_slow_note(const double pct[4])
+{
+    static int n, said;
+    static double gpu, sum[4], limit;
+    static unsigned long long fills0;
+    static ULONGLONG t0;
+    static LONG presents0;
+    if (!ovs_on()) { t0 = 0; return; }
+    const ULONGLONG t = GetTickCount64();
+    if (t0) {
+        gpu += s_ovs_gpu;
+        for (int i = 0; i < 4; i++) sum[i] += pct[i];
+        if (++n < 10) return;
+        const double fps = (double)(ULONG)(s_ovs_presents - presents0) * 1000.0 / (double)(t > t0 ? t - t0 : 1);
+        if (presents0 && fps < limit && said < 200) {     /* not before the first picture */
+            said++;
+            fprintf(stderr, "[slow] 5 s at %.1f frames a second: CPU %.0f%%, PPU %.0f%%, SPU %.0f%%, RSX %.0f%%, GPU"
+                            " %.0f%%; %llu draws fell back to the CPU%c", fps, sum[0] / n, sum[1] / n, sum[2] / n,
+                    sum[3] / n, gpu / n, s_kept_fills - fills0, 10);
+        }
+    }
+    n = 0;
+    gpu = 0.0;
+    memset(sum, 0, sizeof sum);
+    limit = ovs_slow_limit();
+    fills0 = s_kept_fills;
+    presents0 = s_ovs_presents;
+    t0 = t;
+}
+
 /* The PPU, SPU and RSX threads, found by a snapshot of the system's threads every
  * OVS_FIND ticks: on a desktop with a browser open that snapshot holds thousands of
  * threads, and taken every half second it cost ~16% of a core. Their handles stay open
@@ -5791,6 +5848,7 @@ static DWORD WINAPI ovs_sampler(LPVOID arg)
     const DWORD pid = GetCurrentProcessId();
     FILETIME c, e, k, u;
     ULONGLONG wall0 = GetTickCount64();
+    unsigned long long wait0 = s_ovs_ppu_wait ? s_ovs_ppu_wait() : 0;
     FILETIME si0, sk0, su0;
     GetSystemTimes(&si0, &sk0, &su0);
     for (;; tick++) {
@@ -5845,11 +5903,17 @@ static DWORD WINAPI ovs_sampler(LPVOID arg)
         }
         const ULONGLONG wall = GetTickCount64();
         const double win = (double)(wall - wall0) * 1e4;   /* 100 ns units */
+        if (s_ovs_ppu_wait) {
+            const unsigned long long w = s_ovs_ppu_wait(), dw = w - wait0;
+            d[1] = d[1] > dw ? d[1] - dw : 0;
+            wait0 = w;
+        }
         if (win > 0) {
             const double pct[4] = { machine, (double)d[1] * 100.0 / win, (double)d[2] * 100.0 / (win * 6.0),
                                     (double)(d[3] > d[4] ? d[3] : d[4]) * 100.0 / win };   /* the busier RSX thread */
             for (int i = 0; i < 4; i++)
                 InterlockedExchange(&s_ovs_pct[i], (LONG)((pct[i] < 0 ? 0 : pct[i] > 100 ? 100 : pct[i]) * 10.0 + 0.5));
+            ovs_slow_note(pct);
         }
         wall0 = wall;
         MEMORYSTATUSEX ms;
@@ -5874,6 +5938,7 @@ static void ovs_present(void)
     static double t_last, t_win;
     static int frames;
     const double now = perf_now();
+    InterlockedIncrement(&s_ovs_presents);
     if (t_last > 0.0) {
         s_ovs_ft[s_ovs_ft_i] = (float)((now - t_last) * 1000.0);
         s_ovs_ft_i = (s_ovs_ft_i + 1) % OVS_HIST;
@@ -8102,6 +8167,9 @@ static void menu_mode(const char* v)
 }
 static const char* menu_mode_get(void) { return s_borderless ? "borderless" : "windowed"; }
 
+static void menu_cores(const char* v) { ps3_fast_cores_set(ps3_settings_ieq(v, "on")); }
+static const char* menu_cores_get(void) { return ps3_fast_cores_on() ? "on" : "off"; }
+
 extern int ps3_pad_key_vk(const char* name);   /* libs/input/cellPad.c: a key by its [keyboard] name */
 
 /* The live settings into the menu, and its key: system.menu_key (F1 unless the port's defaults or the file say
@@ -8122,6 +8190,7 @@ static void menu_register(void)
                  menu_shader_hint_get);
     ps3_menu_add("graphics", "cas", "CAS sharpening", k_menu_cas, k_menu_cas_n, 5, "off", menu_cas, menu_cas_get);
     ps3_menu_add("graphics", "deband", "Debanding", k_menu_onoff, NULL, 2, "off", menu_deband, menu_deband_get);
+    ps3_menu_add("system", "fast_cores", "Prefer fast CPU cores", k_menu_onoff, NULL, 2, "off", menu_cores, menu_cores_get);
     ps3_menu_set_hotkey(vk);
     ps3_menu_drawn();
     printf("[D3D12] settings menu: %s opens it%c", k, 10);
@@ -9031,6 +9100,150 @@ static void cap_ds_write(OffDS* ds, u32 fi, const char* path)
     rb->lpVtbl->Release(rb);
 }
 
+/* Where a draw's unit takes its picture from, and what the guest's memory holds there, for the manifest: the level of
+ * detail it is kept to, the surface it is read from (if any), and for a compressed texture the mean colour of level 0
+ * and of the first level the minimum lets be read (rsx_texture_bc_summary). A material gone flat (God of War:
+ * Ascension's Kratos, pale yellow in HRTN100IGC) shows here as an empty or one-colour level, or as a surface. */
+static void cap_unit_source(FILE* mf, const D3D12DrawRecord* r, int u)
+{
+    extern uint8_t* vm_base;
+    const u32 c0 = r->tex[u].ctrl0;
+    fprintf(mf, "         raw=0x%08X ctrl0=0x%08X lod=%.2f..%.2f levels=%u", r->tex[u].raw, c0,
+            ((c0 >> 19) & 0xFFFu) / 256.0, ((c0 >> 7) & 0xFFFu) / 256.0, r->tex[u].mips);
+    if (r->tex_dz[u] >= 0)      fprintf(mf, " from=depth-plane[%d]", r->tex_dz[u]);
+    else if (r->tex_ds[u] >= 0) fprintf(mf, " from=depth[%d]", r->tex_ds[u]);
+    else if (r->tex_cv[u] >= 0) fprintf(mf, " from=target-as-half[%d]", r->tex_cv[u]);
+    else if (r->tex_rt[u] >= 0) fprintf(mf, " from=target[%d]", r->tex_rt[u]);
+    else                        fprintf(mf, " from=memory");
+    if (vm_base && r->tex[u].off && r->tex[u].w && r->tex[u].h && r->tex[u].w <= 4096u && r->tex[u].h <= 4096u) {
+        rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+        const u32 n = rsx_texture_mip_chain(r->tex[u].fmt, r->tex[u].w, r->tex[u].h, r->tex[u].mips, 0, lv);
+        u32 first = c0 >> 27 & 0xFu;   /* the minimum's whole levels */
+        if (n && first >= n) first = n - 1;
+        for (int k = 0; n && k < (first ? 2 : 1); k++) {
+            const rsx_tex_level* l = &lv[k ? first : 0];
+            u32 m[3], flat, zero;
+            if (l->tl.compressed && rsx_texture_bc_summary(vm_base + r->tex[u].off + l->offset, l->tl.face_bytes,
+                                                           l->tl.block_bytes, m, &flat, &zero))
+                fprintf(mf, " L%u=(%u,%u,%u) flat=%u%% zero=%u%%", k ? first : 0, m[0], m[1], m[2], flat, zero);
+        }
+    }
+    fputc(10, mf);
+}
+
+/* A draw's fragment program, by its words, once each to <dir>/programs.txt, and the draw's own constants. */
+static void cap_program(FILE* mf, FILE* pf, const D3D12DrawRecord* r)
+{
+    static u64 seen[2048];
+    static u32 n;
+    if (!r) { n = 0; return; }   /* a new capture */
+    if (!r->fp_snap) return;
+    fprintf(mf, "      program=%016llx", (unsigned long long)r->fp_shash);
+    if (r->fp_consts && r->fp_nconsts > 0) {
+        fprintf(mf, " k=");
+        for (int i = 0; i < r->fp_nconsts && i < 64; i++) {
+            float v[4];
+            memcpy(v, r->fp_consts + i * 16, sizeof v);
+            fprintf(mf, "[%g,%g,%g,%g]", v[0], v[1], v[2], v[3]);
+        }
+    }
+    fputc(10, mf);
+    if (!pf || n >= 2048) return;
+    for (u32 i = 0; i < n; i++) if (seen[i] == r->fp_shash) return;
+    seen[n++] = r->fp_shash;
+    fprintf(pf, "program=%016llx fp=0x%08X ctrl=0x%08X bytes=%u", (unsigned long long)r->fp_shash, r->fp_addr,
+            r->fp_ctrl, r->fp_snap_len);
+    for (u32 i = 0; i + 4 <= r->fp_snap_len; i += 4)
+        fprintf(pf, "%c%02X%02X%02X%02X", i % 16 ? ' ' : 10, r->fp_snap[i], r->fp_snap[i + 1], r->fp_snap[i + 2],
+                r->fp_snap[i + 3]);
+    fprintf(pf, "%c%c", 10, 10);
+}
+
+/* The bytes of an array's elements lo..hi (at most 64 of them, evenly spread), for the manifest: each byte's smallest
+ * and largest value over them, 8 bytes at most. base + index * stride wraps as the shader's u32 arithmetic does. */
+static void cap_elem_range(FILE* mf, const u8* half, u64 room, u32 base, u32 stride, u32 bytes, u32 lo, u32 hi)
+{
+    u8 mn[8], mx[8];
+    u32 n = 0, out = 0;
+    const u32 step = hi - lo >= 64u ? (hi - lo) / 63u : 1u;
+    if (bytes > 8u) bytes = 8u;
+    memset(mn, 255, sizeof mn);
+    memset(mx, 0, sizeof mx);
+    for (u64 i = lo; i <= hi; i += step) {
+        const u32 at = base + (u32)i * stride;
+        if ((u64)at + bytes > room) { out++; continue; }
+        for (u32 b = 0; b < bytes; b++) {
+            const u8 v = half[at + b];
+            if (v < mn[b]) mn[b] = v;
+            if (v > mx[b]) mx[b] = v;
+        }
+        n++;
+    }
+    if (!n) { fprintf(mf, " none-in-range"); return; }
+    for (u32 b = 0; b < bytes; b++) fprintf(mf, "%c%02X-%02X", b ? ',' : ' ', mn[b], mx[b]);
+    if (out) fprintf(mf, " (%u outside)", out);
+}
+
+/* What a draw's vertex arrays held, for the manifest: each input's array (guest offset, stride, type, components) or
+ * the constant it reads instead, and for the inputs a texture coordinate or a colour comes in by (2 and 9 in God of
+ * War: Ascension) the range of the bytes the shader read ("gpu") and of the guest's own there now ("mem"). par: the
+ * half of the buffers the batch's records used. A lit segment's other arrays are copied from the same bytes. */
+static void cap_vertex_arrays(FILE* mf, const D3D12DrawRecord* r, u32 par)
+{
+    extern uint8_t* vm_base;
+    extern u32 cellGcmResolveLocated(int local, u32 offset);
+    if (!r->is_vp || !s_d3d.vp_cb_mapped || !s_d3d.vp_vb_mapped) return;
+    const u64 half_off = (u64)par * MAX_VERTICES * 256u;      /* 256: VP_VERT_STRIDE */
+    const u8* half = (const u8*)s_d3d.vp_vb_mapped + half_off;
+    const u64 room = (u64)MAX_VERTICES * 256u * 2u + s_res_vb_size - half_off;
+    fprintf(mf, "      vp=%08x", r->vs_idx >= 0 && r->vs_idx < VP_VS_CACHE ? s_d3d.vp_vs[r->vs_idx].hash : 0u);
+    if (!r->seg_n || r->vertex_count) {   /* fetched on the CPU: 16 float4 a vertex */
+        fprintf(mf, " fetched n=%u", r->vertex_count);
+        for (int k = 0; r->vertex_count && k < 2; k++) {
+            const u32 at = r->vb_byte_offset + (k ? 9u : 2u) * 16u;
+            float v[4];
+            if ((u64)at + sizeof v > room) continue;
+            memcpy(v, half + at, sizeof v);
+            fprintf(mf, " v%u[0]=(%g,%g,%g,%g)", k ? 9u : 2u, v[0], v[1], v[2], v[3]);
+        }
+        fputc(10, mf);
+        return;
+    }
+    u32 fa[64];
+    float fk[64];
+    const u8* cb = (const u8*)s_d3d.vp_cb_mapped + ((u64)par * VP_CB_SLOTS + r->cb_slot) * VP_CB_STRIDE + VP_CB_RAW_OFF;
+    memcpy(fa, cb, sizeof fa);
+    memcpy(fk, cb + sizeof fa, sizeof fk);
+    fprintf(mf, " raw segs=%u", r->seg_n);
+    for (int i = 0; i < 16; i++) {
+        if (fa[i * 4 + 3])
+            fprintf(mf, " a%d=%08X/%u/t%ux%u", i, fa[i * 4], fa[i * 4 + 1], fa[i * 4 + 2] & 15u, fa[i * 4 + 2] >> 4);
+        else if (i == 2 || i == 9)
+            fprintf(mf, " a%d=const(%g,%g,%g,%g)[%08X/%08X]", i, fk[i * 4], fk[i * 4 + 1], fk[i * 4 + 2],
+                    fk[i * 4 + 3], fa[i * 4], fa[i * 4 + 1]);   /* and the array it left: offset, format */
+    }
+    fputc(10, mf);
+    for (u32 s = 0; s < r->seg_n && s < 4u && r->seg_first + s < VP_MAX_SEGS; s++) {
+        const VPRawSeg* sg = &s_seg[r->seg_first + s];
+        u32 h[16];
+        if (!sg->count || (u64)sg->hdr + sizeof h > room) continue;
+        memcpy(h, half + sg->hdr, sizeof h);
+        fprintf(mf, "      seg%u n=%u v=%u..%u lit=%d", s, sg->count, sg->lo, sg->hi, sg->lit);
+        for (int k = 0; k < 2; k++) {
+            const u32 i = k ? 9u : 2u, stride = fa[i * 4 + 1];
+            if (!fa[i * 4 + 3]) continue;
+            const u32 t = fa[i * 4 + 2] & 15u, c = fa[i * 4 + 2] >> 4;
+            const u32 bytes = t == 4u || t == 7u ? c : t == 6u ? 4u : t == 1u || t == 3u || t == 5u ? 2u * c : 4u * c;
+            fprintf(mf, " a%u gpu", i);
+            cap_elem_range(mf, half, room, h[i], stride, bytes, sg->lo, sg->hi);
+            const u32 ea = cellGcmResolveLocated(!(fa[i * 4] & 0x80000000u), fa[i * 4] & 0x7FFFFFFFu);
+            fprintf(mf, " mem@%08X", ea);
+            if (vm_base) cap_elem_range(mf, vm_base, 0xE0000000ull, ea, stride, bytes, sg->lo, sg->hi);
+        }
+        fputc(10, mf);
+    }
+}
+
 static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
 {
     char dir[300]; const char* base = getenv("RSX_CAP_DIR");
@@ -9044,6 +9257,9 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
     snprintf(path, sizeof path, "%s/manifest.txt", dir);
     FILE* mf = fopen(path, "w");
     if (mf) {
+        snprintf(path, sizeof path, "%s/programs.txt", dir);
+        FILE* pf = fopen(path, "w");
+        cap_program(NULL, NULL, NULL);
         fprintf(mf, "frame_count=%llu draws=%u backbuffer=%ux%u\n",
                 (unsigned long long)s_d3d.frame_count, ndraws, s_d3d.width, s_d3d.height);
         for (int i = 0; i < MAX_OFF_RTS; i++)
@@ -9097,8 +9313,13 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                       const u32 fo = cellGcmResolveLocated((r->fp_addr & 3u) == 1, r->fp_addr & ~3u);
                       if (fo != 0xFFFFFFFFu) fpm = rsx_fp_texture_units(vm_base + fo, FP_MAX_BYTES);
                   } }
+                if (r->fp_snap) fpm = r->fp_units;   /* the program as recorded */
+                cap_program(mf, pf, r);
+                cap_vertex_arrays(mf, r, (u32)(s_d3d.vp_parity ^ 1));
                 for (int u = 0; u < VP_TEX_UNITS; u++)
-                    if (r->tex[u].set && ((fpm >> u) & 1u)) {
+                    if (!r->tex[u].set && fpm != 0xFFFFFFFFu && ((fpm >> u) & 1u))
+                        fprintf(mf, "      t%d SAMPLED BUT UNSET (reads 0)%c", u, 10);
+                    else if (r->tex[u].set && ((fpm >> u) & 1u)) {
                         /* The id the textures layer knows it by (rsx_tex_replace.h), from the guest's bytes as
                          * they are at the capture: which mod picture or dumped texture a draw sampled. */
                         char tid[32] = "";
@@ -9116,6 +9337,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                                 (r->tex[u].fmt & 0x40) ? ",NR" : "",
                                 r->tex[u].w, r->tex[u].h, r->tex[u].ctrl1 & 0xFFFF,
                                 r->tex[u].addr, r->tex[u].filter, r->tex[u].border, tid);
+                        cap_unit_source(mf, r, u);
                     }
             }
         }
@@ -9174,6 +9396,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                 nshown++;
             }
         }
+        if (pf) fclose(pf);
         fclose(mf);
     }
 
@@ -10787,6 +11010,15 @@ static void fp_dyn_state(const D3D12DrawRecord* dr, float* ts)
     if (((dr->alpha_ctl >> 16) & 1u) && ((dr->alpha_ctl >> 8) & 0xFFu) < 7u &&
         !env_on("NO_ALPHATEST", &s_env_noalphatest))
         flags |= 0x800u | ((dr->alpha_ctl >> 8) & 7u) << 8;
+    /* A colour pass over a depth prepass (depth EQUAL, not written, no alpha test of its own): the prepass left out the
+     * pixels whose material alpha is 0, and the RSX's title leaves out the whole mesh when its ZPASS count was 0. Our
+     * counts come back too late for that (docs of zq_*), so where two bodies share one place the dissolved one was
+     * painted over the other: God of War: Ascension's flat yellow Kratos. RSX_KEPT_ALPHA=0: as before. */
+    else if ((dr->zs_key & 0x1Fu) == (1u | 2u << 2)) {
+        static int kept = -1;
+        if (kept < 0) { const char* e = getenv("RSX_KEPT_ALPHA"); kept = !(e && *e == '0'); }
+        if (kept) flags |= 0x1000u;
+    }
     u32 aax = 1, aay = 1;
     rsx_aa_grid(dr->rt_fmt, &aax, &aay);
     float* fs = ts + FPCB_STATE * 4;
@@ -10817,6 +11049,13 @@ static int fp_dyn_text(const u8* prog, u32 prog_max, u32 fp_ctrl, u32 dshadow, c
         static int _e = 0;
         if (PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr);
         return n;
+    }
+    /* A material's own alpha, tested when the draw asks (fp_dyn_state, bit 12). Only the texts of such materials
+     * change, and the build ahead keys on the text: FP_DYN_FORM stays, so the rest of its file is still good. */
+    if (rsx_fp_apply_kept_alpha_dyn(hlsl, (u32)cap, prog, prog_max) < 0) {
+        static int _w = 0;
+        if (PS3_LOG_FIRST(_w, 8))
+            fprintf(stderr, "[FP] fp=0x%08X: the material's alpha is not tested (no room)%c", fp_addr, 10);
     }
     /* fp_constants[] after the fixed members, as the static texts have it, and fp_state with them (c17). */
     char from[192], to[256];
@@ -13746,17 +13985,20 @@ static unsigned long long s_cb_written, s_cb_shared, s_cb_same_bank;
 
 /* The raw-fetch attribute table for this draw's slot: the shader's vp_fa/vp_fk
  * (see s_vp_raw_hlsl), from the state the draw was recorded with. */
+static int rt_cap_on(void);
 static void vp_record_raw_cb(u32 slot, const rsx_state* st)
 {
     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
     u32 fa[64];
     float fk[64];
+    const int cap = rt_cap_on();
     for (int i = 0; i < 16; i++) {
         const rsx_vertex_attrib* a = &st->vertex_attribs[i];
         const u32 on = (a->enabled && a->stride) ? 1u : 0u;
         u32 c = a->size ? a->size : 4; if (c > 4) c = 4;
-        fa[i * 4 + 0] = 0;
-        fa[i * 4 + 1] = on ? a->stride : 0;
+        /* the offset, and the format of an array that is off: the shader reads neither, cap_vertex_arrays does */
+        fa[i * 4 + 0] = cap ? a->offset : 0;
+        fa[i * 4 + 1] = on ? a->stride : cap ? a->format : 0;
         fa[i * 4 + 2] = (a->type & 15u) | (c << 4);
         fa[i * 4 + 3] = on;
         /* What an array leaves out is 0, 0, 0, 1 as the input assembler's is, not the attribute's
@@ -15264,6 +15506,26 @@ static ID3D12Resource* fb_copy(int slot)
     return s_fb[slot].res;
 }
 
+/* The key a unit's texture finds an offscreen target by; 0 (no key) for a
+ * block-compressed one, which the RSX cannot have drawn
+ * (rsx_texture_can_be_surface). The targets and depth surfaces stay in their
+ * tables after a title has let their memory go, found by offset alone. God of
+ * War: Ascension moves its streamed textures about in video memory, and one that
+ * lands on such an offset was drawn as the old surface. A cleared depth surface
+ * reads as red and green full, blue zero, which fits Kratos's skin gone flat
+ * pale yellow in the Sparta illusion's cutscene with Ares.
+ * RSX_TEX_DXT_SURFACE=1: matched by offset whatever the format, as before. */
+static int tex_can_be_surface(u32 fmt)
+{
+    static int any = -1;
+    if (any < 0) { const char* e = getenv("RSX_TEX_DXT_SURFACE"); any = e && atoi(e) != 0; }
+    return any || rsx_texture_can_be_surface(fmt);
+}
+static u32 dr_tex_rt_key(const D3D12DrawRecord* dr, int u)
+{
+    return tex_can_be_surface(dr->tex[u].fmt) ? tex_rt_key(dr->tex[u].raw, dr->tex[u].off) : 0u;
+}
+
 /* Whether a bound texture may be a depth surface read as one: not a display
  * buffer with its own target. God of War: Ascension's intro uses only two
  * display buffers and puts a depth surface where the third one lies; the menu
@@ -15272,7 +15534,7 @@ static ID3D12Resource* fb_copy(int slot)
  * rare all-yellow frame. */
 static int tex_reads_depth(const D3D12DrawRecord* dr, int u)
 {
-    return dr->tex[u].set && ((dr->tex_zok >> u) & 1u) &&
+    return dr->tex[u].set && ((dr->tex_zok >> u) & 1u) && tex_can_be_surface(dr->tex[u].fmt) &&
            tex_rt_key(dr->tex[u].raw, dr->tex[u].off) == dr->tex[u].raw;
 }
 
@@ -15329,6 +15591,34 @@ static int off_ds_find(u32 off)
     for (int i = 0; i < MAX_OFF_DS; i++)
         if (s_d3d.off_ds[i].res && s_d3d.off_ds[i].off == off) return i;
     return -1;
+}
+
+/* A compressed texture at the offset of a surface still in the tables: said for
+ * the first eight offsets, so a player's log shows where the old surface would
+ * have been drawn in its place. The tables are read without off_rt_find, which
+ * would mark the target as in use. */
+static void dxt_over_surface_note(const D3D12DrawRecord* dr, int u)
+{
+    static u32 said[8];
+    static int n;
+    const u32 raw = dr->tex[u].raw;
+    if (n >= 8 || !raw) return;
+    u32 w = 0, h = 0;
+    const char* what = NULL;
+    const int z = off_ds_find(raw);
+    if (z >= 0) { what = "depth surface"; w = s_d3d.off_ds[z].w; h = s_d3d.off_ds[z].h; }
+    else if (off_bit_get(s_ort_bits, raw)) {
+        for (int i = 0; i < MAX_OFF_RTS && !what; i++)
+            if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == raw) {
+                what = "render target"; w = s_d3d.off_rt[i].w; h = s_d3d.off_rt[i].h;
+            }
+    }
+    if (!what) return;
+    for (int i = 0; i < n; i++) if (said[i] == raw) return;
+    said[n++] = raw;
+    fprintf(stderr, "[tex] unit %d: a compressed texture (format 0x%02X, %ux%u) at 0x%08X, where a %ux%u %s was: "
+                    "the texture is read, not the old surface%c",
+            u, dr->tex[u].fmt, dr->tex[u].w, dr->tex[u].h, raw, w, h, what, 10);
 }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE off_ds_dsv(int i)
@@ -17974,7 +18264,7 @@ static void rf_prepass(u32 from, u32 to)
              * final frame; and a copy of a display the CPU filled (its opening
              * video, copied to main memory) is read from guest memory. */
             int guest_nonzero = 0;
-            if (dr->tex[_u].set && off_rt_find(tex_rt_key(dr->tex[_u].raw, dr->tex[_u].off)) >= 0) guest_nonzero = 1;
+            if (dr->tex[_u].set && off_rt_find(dr_tex_rt_key(dr, _u)) >= 0) guest_nonzero = 1;
             else if (dr->tex[_u].set && s_screen_copy && dr->tex[_u].off &&
                 dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height) {
                 extern uint8_t* vm_base;
@@ -18019,7 +18309,8 @@ static void rf_prepass(u32 from, u32 to)
                 }
             }
             if (dr->tex[_u].set) {
-                int rt = off_rt_find(tex_rt_key(dr->tex[_u].raw, dr->tex[_u].off));
+                if (!tex_can_be_surface(dr->tex[_u].fmt)) dxt_over_surface_note(dr, _u);
+                int rt = off_rt_find(dr_tex_rt_key(dr, _u));
                 if (rt >= 0) {
                     dr->tex_rt[_u] = rt;
                     /* An RGBA8 target read as Y16_X16_FLOAT: the bytes are two
@@ -18057,7 +18348,8 @@ static void rf_prepass(u32 from, u32 to)
                 if (dr->tex[_u].off &&
                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B ||
                      (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9A ||
-                     _bf == 0x94 || _bf == 0x95 || _bf == 0x9C || _bf == 0x9F)) {
+                     _bf == 0x94 || _bf == 0x95 || _bf == 0x9C || _bf == 0x9F ||
+                     rsx_texture_is_packed_colour(_bf))) {
                     double _tt = perf_on() ? perf_now() : 0.0;
                     int _cube = dr->tex[_u].cube && dr_cube_tex_on();
                     const int _vol = !_cube && dr_unit_vol(dr, _u);
@@ -20216,7 +20508,8 @@ static int vr_class(const rsx_state* st)
  *    guest's bytes, read back after the batch, for the vertexes the segment's first batch names
  *    (a copy spans the batch's index range: the vertexes of culled triangles in it are lit only
  *    here, the SPU's arrays keep what they held); VTX_LIT_DRAW=1 draws the lit copies instead.
- * VTX_LIT_MB: the size of a vp_lit half (default 40). */
+ * VTX_LIT_MB: the size of a vp_lit half (by default 160, 80 or 40 by the video memory there is, rsx_lit_half_mb). A
+ *    full one costs far more than its memory: every later draw of the batch is lit and converted on the CPU. */
 #define VPR_POOL 8192u                 /* more than a ring set's jobs in flight */
 typedef struct { volatile LONG seq; u32 key, n, applied, bytes, skin; volatile LONG done; u8 tag[16]; } vpr_head;
 static u8* s_vpr_pool;                 /* VPR_POOL slots: a head, then the record */
@@ -20539,7 +20832,15 @@ static int vpass_build(void)
     }
     cs->lpVtbl->Release(cs);
     if (FAILED(hr)) { fprintf(stderr, "[vtx-lit] the vertex pass's pipeline failed (0x%08lX)%c", hr, 10); return 0; }
-    { const char* e = getenv("VTX_LIT_MB"); u32 mb = e ? (u32)atoi(e) : 40u;
+    { const char* e = getenv("VTX_LIT_MB");
+      u32 mb = e ? (u32)atoi(e) : 0u;
+      if (!e) {
+          DXGI_QUERY_VIDEO_MEMORY_INFO vm;
+          memset(&vm, 0, sizeof vm);
+          if (s_adapter3)
+              s_adapter3->lpVtbl->QueryVideoMemoryInfo(s_adapter3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm);
+          mb = rsx_lit_half_mb(vm.Budget);
+      }
       if (mb < 4) mb = 4;
       if (mb > 512) mb = 512;
       s_vpass.lit_half = mb << 20; }
@@ -20554,6 +20855,12 @@ static int vpass_build(void)
     bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     hr = dev->lpVtbl->CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, NULL,
                                               &IID_ID3D12Resource, (void**)&s_vpass.lit);
+    if (FAILED(hr) && s_vpass.lit_half > (40u << 20)) {   /* no room for that much: the size every card had */
+        s_vpass.lit_half = 40u << 20;
+        bd.Width = 2ull * s_vpass.lit_half;
+        hr = dev->lpVtbl->CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, NULL,
+                                                  &IID_ID3D12Resource, (void**)&s_vpass.lit);
+    }
     if (SUCCEEDED(hr)) {
         hp.Type = D3D12_HEAP_TYPE_UPLOAD;
         bd.Width = 2ull * VPT_HALF;
@@ -20885,6 +21192,17 @@ static void vpass_reset(void)
 {
     s_cb_gen++;                 /* the constant slots: none of the last batch's to share */
     s_cb_next = 0;              /* and its half's slots taken from the first again */
+    {   /* the most a batch has needed, said as it grows by 16 MB: what a report has to show of a scene's size */
+        static u32 most;
+        const u32 step = s_vpass.lit_used >> 24;
+        if (step > most) {
+            most = step;
+            fprintf(stderr, "[vtx-lit] the most so far: %u of %u MB of lit copies, %u segments; %llu draws shared an"
+                            " earlier one's%c", s_vpass.lit_used >> 20, s_vpass.lit_half >> 20, s_vpass.nseg,
+                    s_lit_shared, 10);
+        }
+    }
+    rsx_lit_share_reset(&s_lit_share);
     s_vpass.nseg = 0;
     s_vpass.lit_used = 0;
     s_vpass.rec_used = 0;
@@ -21672,7 +21990,7 @@ static unsigned long long s_kd[KD_N];
 static u32 kept_no(int why) { s_kd[why]++; return 0; }
 
 /* A kept block's bytes in the resident parts, the first time (rsx_kept.h). 0: no room. */
-static unsigned long long s_kept_draws, s_kept_fills;
+static unsigned long long s_kept_draws;
 static int kept_resident(rsx_kept* k)
 {
     if (s_res_retiring) return 0;   /* starting over: not even a block that is there (see render_frame) */
@@ -21829,7 +22147,8 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
     const u32 data = (u32)(at - hdr);
 
     u32 lhdr = 0;
-    int lit = 0;
+    int lit = 0, share = 0;
+    rsx_lit_key key;
     if (k->skin && !s_vpass.set) return kept_no(KD_SKIN_NO_PASS);
     if (k->nverts > 0xFFFFu) return kept_no(KD_BIG);   /* the pass's table: the count in a word's low half */
     if (s_vpass.set && (k->stride == s_vpass.stride || k->skin)) {
@@ -21839,6 +22158,27 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
         if (h->applied) return kept_no(KD_APPLIED);
         if (!vpass_build()) return kept_no(KD_PASS);
         if ((k->skin != 0) != (h->skin != 0)) return kept_no(KD_SKIN_DIFF);
+        if (!na && lit_share_on()) {   /* nothing of the draw's own in the copy: an earlier draw's will do */
+            memset(&key, 0, sizeof key);
+            key.block = k; key.io = io; key.seq = (u32)seq;
+            key.res_vb = k->res_vb; key.res_gen = k->res_gen; key.nverts = k->nverts;
+            for (int j = 0; j < 16; j++) key.rel[j] = RSX_LIT_SHARE_NONE;
+            for (int j = 0; j < nb; j++) key.rel[bslot[j]] = bd[j];
+            u32 shdr, slhdr;
+            if (rsx_lit_share_find(&s_lit_share, &key, &shdr, &slhdr)) {
+                VPRawSeg* sg = &s_seg[s_seg_n++];
+                sg->ib_first = (2u - par) * VP_MAX_INDICES + k->res_ib + first;
+                sg->count    = count;
+                sg->hdr      = shdr;
+                sg->lo = lo; sg->hi = hi;
+                sg->lit = 1; sg->lhdr = slhdr;
+                s_raw_run_valid = 0;
+                s_kept_draws++;
+                s_lit_shared++;
+                return count;
+            }
+            share = 1;
+        }
         u8* tab = s_vpass.tab_mapped + (size_t)par * VPT_HALF;
         u32 rec_off;
         if (s_vpass.last_ok && s_vpass.last_key == h->key && s_vpass.last_seq == seq) {
@@ -21860,6 +22200,7 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
         s_vpass.nseg++;
         s_vpass.lit_used = lhdr + need;
         lit = 1;
+        if (share) rsx_lit_share_add(&s_lit_share, &key, (u32)hdr, lhdr);
         if (s_vs_on > 0) { s_vs.lit_segs++; s_vs.lit_verts += k->nverts; }
     }
     u8* base = (u8*)s_d3d.vp_vb_mapped + (u64)par * MAX_VERTICES * VP_VERT_STRIDE;
@@ -22785,6 +23126,13 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
     }
 }
 
+static int tex_packed_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("RSX_TEX_PACKED"); v = !(e && atoi(e) == 0); }
+    return v;
+}
+
 static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
 {
     (void)ud;
@@ -22916,6 +23264,10 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
           * it every glyph drew as a solid quad), Y16_X16, X32_FLOAT and
           * Y16_X16_FLOAT (its post-process intermediates). */
          base_fmt == 0x94 || base_fmt == 0x95 || base_fmt == 0x9C || base_fmt == 0x9F ||
+         /* The packed 16-bit colours and D8R8G8B8, which the decode, the crossbar
+          * and the view's format have. Dropped here, the unit kept the texture an
+          * earlier draw had there. RSX_TEX_PACKED=0: dropped, as before. */
+         (rsx_texture_is_packed_colour(base_fmt) && tex_packed_on()) ||
          /* Depth textures, read from the depth surface at their offset
           * (dr_tex_depth_fmt): God of War: Ascension's shadow maps. Dropped,
           * the unit kept the texture bound before. */
@@ -22983,6 +23335,15 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                         unit, (tex->format >> 8) & 0xFFu, width, height,
                         (tex->format>>16)&0xFFFFu, (tex->format&4)?1:0, offset, 10); } }
         s_d3d.cur_texs[unit].set = 1;
+    } else if ((int)unit < s_units) {
+        /* The unit keeps what it had: said once a format, so a log names it. */
+        static u32 said;
+        const u32 bit = 1u << (base_fmt & 0x1Fu);
+        if (!(said & bit)) {
+            said |= bit;
+            fprintf(stderr, "[tex] unit %u: format 0x%02X (%ux%u at 0x%08X) is not read here: the unit keeps its "
+                            "earlier texture%c", unit, format, width, height, offset, 10);
+        }
     }
     if (base_fmt == 0x81 /* B8 */) {
         s_d3d.tex_src_offset = cellGcmResolveLocated((tex->format & 3) == 1, offset);
@@ -23457,6 +23818,7 @@ static DWORD WINAPI rt_main(LPVOID arg)
 {
     (void)arg;
     ps3_thread_name("rsx render");
+    ps3_fast_core_thread("rsx render");
     LONG done = 0;
     u32 stall = 0;   /* records published when a pass could not go on (a pipeline being built) */
     for (;;) {
