@@ -311,6 +311,7 @@ typedef struct {
     spu_thread_handle_t host_thread;
     spu_thread_event_t  finish_event;
     int                 running;
+    int                 has_thread;     /* host_thread is started and not reaped (spu_reap_thread) */
     spu_ppu_fallback_fn fb_handler;
     void*               fb_user;
     /* Live spu_context while a lifted worker is running on its host thread
@@ -364,6 +365,20 @@ static uint32_t     s_spu_next_group_id  = 0x1000;
 static uint32_t     s_spu_next_thread_id = 0x2000;
 static int          s_spu_initialized    = 0;
 
+/* Two PPU threads can create groups or threads at once; without the lock both could take the same slot. */
+static volatile long s_spu_table_lock;
+static void spu_table_lock(void)
+{
+    while (__atomic_exchange_n(&s_spu_table_lock, 1, __ATOMIC_ACQUIRE)) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+}
+static void spu_table_unlock(void) { __atomic_store_n(&s_spu_table_lock, 0, __ATOMIC_RELEASE); }
+
 static spu_group_t* spu_find_group(uint32_t id)
 {
     for (int i = 0; i < MAX_SPU_GROUPS; i++) {
@@ -375,6 +390,7 @@ static spu_group_t* spu_find_group(uint32_t id)
 
 static spu_group_t* spu_alloc_group(void)
 {
+    spu_table_lock();
     for (int i = 0; i < MAX_SPU_GROUPS; i++) {
         if (!s_spu_groups[i].in_use) {
             memset(&s_spu_groups[i], 0, sizeof(s_spu_groups[i]));
@@ -383,9 +399,11 @@ static spu_group_t* spu_alloc_group(void)
             s_spu_groups[i].state  = SPU_GROUP_STATE_INITIALIZED;
             s_spu_groups[i].exit_status = 0;
             s_spu_groups[i].cause  = SPU_GROUP_CAUSE_ALL_THREADS_EXIT;
+            spu_table_unlock();
             return &s_spu_groups[i];
         }
     }
+    spu_table_unlock();
     return NULL;
 }
 
@@ -400,14 +418,17 @@ static spu_thread_t* spu_find_thread(uint32_t tid)
 
 static spu_thread_t* spu_alloc_thread(void)
 {
+    spu_table_lock();
     for (int i = 0; i < MAX_SPU_THREADS; i++) {
         if (!s_spu_threads[i].in_use) {
             memset(&s_spu_threads[i], 0, sizeof(s_spu_threads[i]));
             s_spu_threads[i].in_use = 1;
             s_spu_threads[i].tid    = s_spu_next_thread_id++;
+            spu_table_unlock();
             return &s_spu_threads[i];
         }
     }
+    spu_table_unlock();
     return NULL;
 }
 
@@ -701,6 +722,25 @@ static void spu_spawn_host_thread(spu_thread_handle_t* out,
 }
 #endif
 
+/* Wait for the thread's host thread to end and release it, whether or not it still runs. group_join did this only for
+ * threads that were still running, so each one that had finished before the join left its host thread behind. */
+static void spu_reap_thread(spu_thread_t* t)
+{
+    if (!t->has_thread) return;
+#ifdef _WIN32
+    if (t->host_thread) {
+        WaitForSingleObject(t->host_thread, INFINITE);
+        CloseHandle(t->host_thread);
+        t->host_thread = NULL;
+    }
+#else
+    pthread_join(t->host_thread, NULL);
+    pthread_mutex_destroy(&t->finish_event.mu);
+    pthread_cond_destroy(&t->finish_event.cv);
+#endif
+    t->has_thread = 0;
+}
+
 /* Host-thread entry for a thread running its image's own lifted SPU code.
  *
  * Everything SPU here is in runtime/spu/spu_lifted_thread.c; this is the part
@@ -806,7 +846,7 @@ static uint32_t spu_load_image_to_ls(uint32_t img_ea, uint8_t* ls)
         uint32_t ls_start = vm_read_be32(b + 0x04) & (SPU_LS_SIZE - 1);
         uint32_t size     = vm_read_be32(b + 0x08);
         uint32_t src_lo   = vm_read_be32(b + 0x14);
-        if (ls_start + size > SPU_LS_SIZE) size = SPU_LS_SIZE - ls_start;
+        if (size > SPU_LS_SIZE - ls_start) size = SPU_LS_SIZE - ls_start;
         if (type == 1 && src_lo)              /* COPY: guest EA -> LS */
             memcpy(ls + ls_start, vm_base + src_lo, size);
         else if (type == 2)                   /* FILL: zero */
@@ -1031,6 +1071,7 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
         if (idx >= MAX_SPU_THREADS) continue;
         spu_thread_t* t = &s_spu_threads[idx];
         if (!t->in_use) continue;
+        spu_reap_thread(t);     /* a group started again without a join */
 
         /* Real SPU execution first. If the title registered lifted code for
          * this thread's image, the thread runs THAT -- on its own host thread,
@@ -1063,6 +1104,7 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
                 t->finish_event.done = 0;
                 spu_spawn_host_thread(&t->host_thread, spu_exec_thread_proc, t);
 #endif
+                t->has_thread = 1;
                 fprintf(stderr, "[SPU] group_start id=0x%X tid=0x%X entry=0x%08X "
                         "args=0x%08X -> LIFTED SPU execution (image %d, "
                         "r3=0x%08X%08X r4=0x%08X%08X r5=0x%08X%08X r6=0x%08X%08X)\n",
@@ -1181,6 +1223,7 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
         t->finish_event.done = 0;
         spu_spawn_host_thread(&t->host_thread, spu_fallback_thread_proc, t);
 #endif
+        t->has_thread = 1;
         /* Start handshake for a persistent worker: do not let group_start
          * return until the worker has published its live context.
          *
@@ -1266,24 +1309,7 @@ static int64_t sys_spu_thread_group_join_handler(ppu_context* ctx)
             if (idx >= MAX_SPU_THREADS) continue;
             spu_thread_t* t = &s_spu_threads[idx];
             if (!t->in_use) continue;
-            if (t->running) {
-#ifdef _WIN32
-                if (t->finish_event)
-                    WaitForSingleObject(t->finish_event, INFINITE);
-                if (t->host_thread) {
-                    CloseHandle(t->host_thread);
-                    t->host_thread = NULL;
-                }
-#else
-                pthread_mutex_lock(&t->finish_event.mu);
-                while (!t->finish_event.done)
-                    pthread_cond_wait(&t->finish_event.cv, &t->finish_event.mu);
-                pthread_mutex_unlock(&t->finish_event.mu);
-                pthread_join(t->host_thread, NULL);
-                pthread_mutex_destroy(&t->finish_event.mu);
-                pthread_cond_destroy(&t->finish_event.cv);
-#endif
-            }
+            spu_reap_thread(t);
             if (t->exit_status < worst) worst = t->exit_status;
         }
         /* ALL_THREADS_EXIT is only the DEFAULT. A thread that stopped on
@@ -1344,6 +1370,16 @@ static int64_t sys_spu_thread_group_destroy_handler(ppu_context* ctx)
             uint32_t idx = g->thread_indices[i];
             if (idx < MAX_SPU_THREADS) {
                 spu_thread_t* t = &s_spu_threads[idx];
+                if (t->running) {
+                    /* Terminated, never joined, and still on its host thread: freeing its context would pull the local
+                     * store from under it. Its slot stays taken. */
+                    fprintf(stderr, "[SPU] group_destroy id=0x%X: tid 0x%X still runs, left in place\n", id, t->tid);
+                    continue;
+                }
+                spu_reap_thread(t);
+#ifdef _WIN32
+                if (t->finish_event) { CloseHandle(t->finish_event); t->finish_event = NULL; }
+#endif
                 if (t->local_store) {
                     free(t->local_store);
                     t->local_store = NULL;
@@ -1834,7 +1870,7 @@ static int64_t sys_spu_thread_write_ls_handler(ppu_context* ctx)
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
         return -1;
     }
-    if (ls_offset + type > SPU_LS_SIZE) {
+    if (type > 8 || ls_offset > SPU_LS_SIZE - type) {
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002; /* CELL_EFAULT */
         return -1;
     }
@@ -1885,7 +1921,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
      * query result travels. */
     { extern const uint8_t* spurs_job_ls_for_handle(uint32_t);
       const uint8_t* jls = spurs_job_ls_for_handle(tid);
-      if (jls && value_ea && vm_base && ls_offset + type <= SPU_LS_SIZE) {
+      if (jls && value_ea && vm_base && type <= 8 && ls_offset <= SPU_LS_SIZE - type) {
           uint64_t v = 0;
           for (uint32_t k = 0; k < type && k < 8; k++)
               v = (v << 8) | jls[ls_offset + k];
@@ -1904,7 +1940,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
         return -1;
     }
-    if (ls_offset + type > SPU_LS_SIZE) {
+    if (type > 8 || ls_offset > SPU_LS_SIZE - type) {
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
         return -1;
     }
@@ -2368,15 +2404,12 @@ static int64_t sys_spu_thread_write_snr_handler(ppu_context* ctx)
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005;
         return -1;
     }
-    if (t->sctx) {
-        spu_channel* ch = &t->sctx->ch_sig_notify[num];
-        int or_mode = (t->spu_cfg >> num) & 1;
-        if (or_mode && ch->count)
-            ch->value |= val;
-        else
-            spu_channel_write(ch, val);
+    spu_context* sc = t->live_ctx ? (spu_context*)t->live_ctx : t->sctx;    /* as write_spu_mb picks it */
+    if (sc) {
+        const int or_mode = (t->spu_cfg >> num) & 1;
+        spu_signal_write(&sc->ch_sig_notify[num], val, or_mode);
         extern void spu_ch_wake(spu_context*);
-        spu_ch_wake(t->sctx);
+        spu_ch_wake(sc);
         { static int n = 0; if (n < 12) { n++;
             fprintf(stderr, "[SPU] write_snr tid=0x%X snr%u <- 0x%08X (%s)\n",
                     tid, num + 1, val, or_mode ? "OR" : "overwrite");

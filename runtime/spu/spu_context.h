@@ -880,6 +880,16 @@ static inline uint32_t spu_channel_read(spu_channel* ch)
     return val;
 }
 
+/* A signal-notification register holds one word: a write while one is pending ORs into it (OR mode) or replaces it. */
+static inline void spu_signal_write(spu_channel* ch, uint32_t val, int or_mode)
+{
+    SPU_CH_LOCK(ch);
+    ch->value = or_mode && ch->count ? ch->value | val : val;
+    ch->q[ch->head] = ch->value;
+    ch->count = 1;
+    SPU_CH_UNLOCK(ch);
+}
+
 static inline int spu_channel_has_data(const spu_channel* ch)
 {
     return ch->count > 0;
