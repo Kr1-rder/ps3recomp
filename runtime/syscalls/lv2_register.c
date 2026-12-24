@@ -1007,6 +1007,16 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
     uint32_t id = (uint32_t)ctx->gpr[3];
     spu_group_t* g = spu_find_group(id);
     if (!g) { ctx->gpr[3] = (uint64_t)(int64_t)-1; return -1; }
+    /* A thread of the last run is still on its host thread (the group was started twice, or terminated and not joined):
+     * starting it again would run two threads on one local store. */
+    for (uint32_t i = 0; i < g->num_threads && i < 8; i++) {
+        const uint32_t idx = g->thread_indices[i];
+        if (idx < MAX_SPU_THREADS && s_spu_threads[idx].in_use && s_spu_threads[idx].running) {
+            fprintf(stderr, "[SPU] group_start id=0x%X: tid 0x%X still runs, not started\n", id, s_spu_threads[idx].tid);
+            ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000F; /* CELL_ESTAT */
+            return -1;
+        }
+    }
     g->state = SPU_GROUP_STATE_RUNNING;
     /* This run has produced no cause yet. group_join now preserves a cause a
      * thread reported, so a group id started a second time has to begin with a
