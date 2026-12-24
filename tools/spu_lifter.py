@@ -736,6 +736,11 @@ class SPULifter:
         sources = {}
         for i in body:
             t = self._branch_target(i)
+            if t is None:
+                # An indirect branch to a constant is a goto too (compute_pc_jumps): the SDK's
+                # "interrupts off, go on at the next instruction" right before a loop enters it
+                # at t's label, past what is prepared or loaded before that label.
+                t = self.pc_jump.get(i.addr)
             if t is not None and start <= t < end:
                 sources.setdefault(t, []).append(i.addr)
         out = []
