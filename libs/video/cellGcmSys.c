@@ -4086,6 +4086,14 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
 {
     if (!ctx_ea) return;
     if (s_seg_size && ctx_ea == s_gcm_context_ea) { gcm_fifo_next_segment(ctx_ea); return; }
+    /* Counted from before `current` is read. The drain thread can recycle this
+     * ring at the same moment ("recycled the title's own ring"): it moves
+     * `current`, `put` and `get` to begin and counts that. Counted from after
+     * the read, a recycle in between went unseen, and with get == put == begin
+     * the wait below had nothing to wait for and stopped the title for 2 s
+     * (God of War: Chains of Olympus). */
+    const u32 back_jumps0 = s_fifo_back_jumps;
+    atomic_thread_fence(memory_order_acquire);
     u32 begin   = vm_read32(ctx_ea + 0x0);
     u32 current = vm_read32(ctx_ea + 0x8);
     if (current <= begin) return;                       /* nothing to recycle */
@@ -4107,7 +4115,6 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
      * consumes the tail, follows the jump, and idles at begin; then it's safe
      * for the guest to write from begin (that region was consumed long ago). */
     u32 io_begin = gcm_ea2io(begin);
-    const u32 back_jumps0 = s_fifo_back_jumps;
     if (io_begin != 0xFFFFFFFFu) {
         vm_write32(current, 0x20000000u | io_begin);            /* JUMP begin  */
         /* The jump has to be in guest memory before `put` moves behind the
