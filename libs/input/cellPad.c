@@ -1067,7 +1067,13 @@ static void pad_init_backend(void)
 
 static void pad_shutdown_backend(void)
 {
-    /* XInput needs no explicit shutdown */
+    /* XInput keeps the motors at what they were last set to: stop the ones left running. */
+    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
+        if (s_port_owner[p] != PAD_OWN_XINPUT || !(s_rumble[p].lo | s_rumble[p].hi) || !p_xi_set_state) continue;
+        XINPUT_VIBRATION off = { 0, 0 };
+        p_xi_set_state((DWORD)p, &off);
+        s_rumble[p].lo = s_rumble[p].hi = 0;
+    }
 #if PAD_SDL3
     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) if (s_sdl_ready > 0 && s_sdl_pad[p]) pad_sdl_close(p, 0);
 #endif
