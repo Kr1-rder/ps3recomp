@@ -249,13 +249,26 @@ static int yz_format(char* out, size_t cap, const char* fmt, va_list ap)
     while (*fmt && p + 1 < cap) {
         if (*fmt != '%') { out[p++] = *fmt++; continue; }
         char spec[40]; int si = 0; spec[si++] = *fmt++;          /* '%' */
-        while (*fmt && strchr("-+ #0123456789.*lhLqjzt", *fmt) && si < 38) spec[si++] = *fmt++;
+        while (*fmt && strchr("-+ #0123456789.*lhLqjzt", *fmt) && si < 38) {
+            if (*fmt != '*') { spec[si++] = *fmt++; continue; }
+            fmt++;                       /* a width or precision from the arguments: into the spec as a number */
+            char num[16];
+            const int nn = snprintf(num, sizeof num, "%d", (int)va_arg(ap, unsigned long long));
+            if (num[0] == '-' && spec[si - 1] == '.') { si--; continue; }   /* a negative precision is none */
+            if (si + nn >= 38) break;
+            memcpy(spec + si, num, (size_t)nn); si += nn;
+        }
         char c = *fmt ? *fmt++ : 0; spec[si++] = c; spec[si] = 0;
         char tmp[1024]; int n = 0;
         if (c == '%') { out[p++] = '%'; continue; }
+        else if (c == 'n') { (void)va_arg(ap, unsigned long long); continue; }   /* a guest pointer: never the host's to write */
         else if (c == 's') {
             u32 g = (u32)va_arg(ap, unsigned long long);
             const char* hs = g ? (const char*)(vm_base + g) : "(null)";
+            if (si == 2) {               /* a plain %s: all of it, however long */
+                while (*hs && p + 1 < cap) out[p++] = *hs++;
+                continue;
+            }
             n = snprintf(tmp, sizeof tmp, spec, hs);
         } else if (c == 'c') {
             int v = (int)va_arg(ap, unsigned long long); n = snprintf(tmp, sizeof tmp, spec, v);
@@ -269,6 +282,7 @@ static int yz_format(char* out, size_t cap, const char* fmt, va_list ap)
             if (strstr(spec, "ll") || strstr(spec, "q")) n = snprintf(tmp, sizeof tmp, spec, (long long)v);
             else n = snprintf(tmp, sizeof tmp, spec, (int)v);
         }
+        if (n >= (int)sizeof tmp) n = (int)sizeof tmp - 1;   /* what snprintf wanted, not what fit */
         for (int k = 0; k < n && p + 1 < cap; k++) out[p++] = tmp[k];
     }
     out[p] = 0;
@@ -877,6 +891,7 @@ static u32 yz_bin_for(u32 need)
 static u32 yz_heap_alloc(u32 size, u32 align)
 {
     if (align < 16) align = 16;
+    if (size > YZ_HEAP_END - YZ_HEAP_BASE || align > YZ_HEAP_END - YZ_HEAP_BASE) return 0;   /* need would wrap */
     u32 need = size + align + 16;         /* header + worst-case alignment pad */
     u32 b = yz_bin_for(need);
     u32 raw;
@@ -888,8 +903,9 @@ static u32 yz_heap_alloc(u32 size, u32 align)
     } else {
         if (s_heap_bump == 0) s_heap_bump = YZ_HEAP_BASE;
         raw = s_heap_bump;
+        /* Moved only when it fits: past the end it stayed there, and one request too large failed every later one. */
+        if ((1u << b) > YZ_HEAP_END - raw) { slot_unlock(); return 0; }
         s_heap_bump += (1u << b);
-        if (s_heap_bump > YZ_HEAP_END) { slot_unlock(); return 0; }
     }
     slot_unlock();
 
@@ -1010,9 +1026,9 @@ void* _sys_realloc(void* ptr, u32 size)
                  vm_read32(old - 12) == YZ_HEAP_MAGIC) ? vm_read32(old - 8) : 0;
     u32 fresh = yz_heap_alloc(size, 16);
     if (!fresh) return NULL;
-    u32 copy = size;
+    u32 copy = size;                                        /* rounded up to words below: blocks are */
     if (b_old && b_old < YZ_BINS && (1u << b_old) < copy) copy = (1u << b_old);
-    for (u32 i = 0; i + 4 <= copy; i += 4) vm_write32(fresh + i, vm_read32(old + i));
+    for (u32 i = 0; i < copy; i += 4) vm_write32(fresh + i, vm_read32(old + i));
     yz_heap_free(old);
     return (void*)(uintptr_t)fresh;
 }
