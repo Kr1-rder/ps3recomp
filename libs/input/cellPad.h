@@ -219,6 +219,20 @@ const char* ps3_pad_key_name(int vk);
  * as input.api = api would have it (NULL: as the setting has it). Only looks. */
 int ps3_pad_host_describe(const char* api, char* out, size_t n);
 
+/* The same window moved by a controller, before the game runs (Windows): the
+ * first one as it is now, read through input.api = api. Sticks -32768..32767,
+ * up positive, no dead zone; triggers 0..255; buttons as CELL_PAD_CTRL_*, not
+ * moved by input.map_*. 0: there is none. Then its motors (0..65535; 0, 0
+ * stops them), and _done before the game starts. */
+typedef struct PS3PadHost {
+    u16   buttons;
+    short lx, ly, rx, ry;
+    u8    l2, r2;
+} PS3PadHost;
+int  ps3_pad_host_read(const char* api, PS3PadHost* out);
+int  ps3_pad_host_rumble(unsigned low, unsigned high);
+void ps3_pad_host_done(void);
+
 #ifdef __cplusplus
 }
 #endif
