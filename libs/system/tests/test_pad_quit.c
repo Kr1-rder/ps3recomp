@@ -77,6 +77,17 @@ int main(void)
     CHECK(s_quits == 1);
     reports(0, 100);
 
+    /* Answered with a stick that rests off centre: the pad is the title's again after HOLD_MAX_MS, not never. */
+    reports(SEL_START, 1300);
+    CHECK(wait_open(1, 1000));
+    reports(0, 300);
+    reports(BTN_CIRCLE, 100);
+    CHECK(wait_open(0, 1000));
+    ps3_sysdlg_pad(0, 220);
+    CHECK(ps3_sysdlg_active());
+    for (unsigned t = 0; t < HOLD_MAX_MS + 200; t += 10) { ps3_sysdlg_pad(0, 220); sleep_ms(10); }
+    CHECK(!ps3_sysdlg_active());
+
     s_quit_on = -1;                                /* system.pad_quit off: a hold asks nothing */
     s_setting = 0;
     reports(SEL_START, 1500);
