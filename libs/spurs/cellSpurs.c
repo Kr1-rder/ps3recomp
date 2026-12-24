@@ -141,7 +141,13 @@ static EventFlagSync* ef_sync_find(uint32_t ea)
 static void spurs_commit_hook(uint32_t line);
 static EventFlagSync* ef_sync_alloc(uint32_t ea)
 {
-    for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
+    /* Slots are taken from any PPU thread and from SPU workers: one at a time, and
+     * the flag may have got its slot from another thread since the caller looked.
+     * A slot is never given back, so nobody can be left holding a dead lock. */
+    static SRWLOCK alloc_lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&alloc_lock);
+    EventFlagSync* s = ef_sync_find(ea);
+    for (int i = 0; !s && i < MAX_EVENT_FLAGS; i++) {
         if (!s_ef_sync[i].initialized) {
             s_ef_sync[i].ea = ea;
             { extern void (*g_spu_line_commit_hook)(uint32_t);
@@ -153,11 +159,12 @@ static EventFlagSync* ef_sync_alloc(uint32_t ea)
             pthread_mutex_init(&s_ef_sync[i].mtx, NULL);
             pthread_cond_init(&s_ef_sync[i].cond, NULL);
 #endif
-            s_ef_sync[i].initialized = 1;
-            return &s_ef_sync[i];
+            __atomic_store_n(&s_ef_sync[i].initialized, 1, __ATOMIC_RELEASE);
+            s = &s_ef_sync[i];
         }
     }
-    return NULL;
+    ReleaseSRWLockExclusive(&alloc_lock);
+    return s;
 }
 
 /* Lenient lookup: a flag touched before we saw its Initialize (alternate init
@@ -172,20 +179,6 @@ static EventFlagSync* ef_sync_get(uint32_t ea)
                             "-- sync slot auto-allocated\n", ea);
     }
     return s;
-}
-
-static void ef_sync_free(EventFlagSync* sync)
-{
-    if (!sync) return;
-#ifdef _WIN32
-    DeleteCriticalSection(&sync->cs);
-    /* CONDITION_VARIABLE has no destroy on Windows */
-#else
-    pthread_mutex_destroy(&sync->mtx);
-    pthread_cond_destroy(&sync->cond);
-#endif
-    sync->ea = 0;
-    sync->initialized = 0;
 }
 
 static inline void ef_lock(EventFlagSync* s)
@@ -956,8 +949,14 @@ s32 cellSpursSetMaxContention(CellSpurs* spurs, CellSpursWorkloadId wid,
         spurs_api_unlock(si); return CELL_SPURS_CORE_ERROR_SRCH;
     }
 
+    /* Capped at 8 SPUs, as in AddWorkload: a 32-workload instance keeps it in 4 bits,
+     * where 16 would read as 0 and stop the workload. The byte is in the line that
+     * SPUs commit with PUTLLC, so it is written under that line's lock. */
+    if (maxContention > 8) maxContention = 8;
     s_workloads[wid].maxContention = maxContention;
+    ef_line_begin(si->ea);
     wkl_count_set(si->ea, SPURS_WKL_MAXCONT, wid, si->is2, maxContention);
+    ef_line_end(si->ea);
     spurs_api_unlock(si);
     return CELL_OK;
 }
@@ -1899,10 +1898,12 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
             /* The minimum has no second set, and a 32-workload instance leaves
              * the field unused (RPCS3 writes it for CellSpurs only). The
              * maximum is capped at 8 SPUs, as SPURS caps it. */
+            ef_line_begin(spurs_ea);
             if (!si->is2)
                 *(vm_base + spurs_ea + SPURS_WKL_MINCONT + i) = (u8)(minContention ? minContention : 1);
             wkl_count_set(spurs_ea, SPURS_WKL_MAXCONT, i, si->is2,
                           maxContention ? (maxContention > 8 ? 8 : maxContention) : 1);
+            ef_line_end(spurs_ea);
             vm_write32(spurs_ea + SPURS_WKL_ENABLED,
                        vm_read32(spurs_ea + SPURS_WKL_ENABLED) | (0x80000000u >> i));
             *(vm_base + spurs_ea + SPURS_SYSSRV_MSG) = 0xFF;
@@ -3330,6 +3331,8 @@ void spurs_signal_workload(u32 spurs_ea, u32 wid)
     ef_w16(a, (u16)(vm_read16(a) | wkl_signal_bit(wid)));
     ef_line_end(spurs_ea);
     si->idle[wid] = 0;
+    /* As in spurs_line_committed: the kick is what a coordinator that is not asleep yet sees. */
+    __atomic_store_n(&si->kick, 1, __ATOMIC_RELEASE);
     WakeConditionVariable(&si->wake);
 }
 
@@ -3379,9 +3382,13 @@ s32 cellSpursEventFlagInitialize(CellSpursTaskset* taskset,
     if (eventFlag_ea & 0x7F)
         return CELL_SPURS_TASK_ERROR_ALIGN;
 
-    /* Re-initialization: recycle the sync slot. */
-    EventFlagSync* old = ef_sync_find(eventFlag_ea);
-    if (old) ef_sync_free(old);
+    /* A flag initialized again keeps its slot: an SPU commit hook or a waiter may
+     * be inside its lock. */
+    EventFlagSync* sync = ef_sync_alloc(eventFlag_ea);
+    if (!sync) {
+        printf("[cellSpurs] EventFlagInitialize: no free sync slots!\n");
+        return CELL_SPURS_TASK_ERROR_NOMEM;
+    }
 
     for (uint32_t o = 0; o < EF_GUEST_SIZE; o += 8)
         vm_write64(eventFlag_ea + o, 0);
@@ -3391,12 +3398,6 @@ s32 cellSpursEventFlagInitialize(CellSpursTaskset* taskset,
      * to signal, and our Set hook passes it to spu_taskset_signal_task. */
     vm_write8(eventFlag_ea + EF_IS_IWL, 0);
     vm_write64(eventFlag_ea + EF_ADDR, (uint64_t)taskset_ea);
-
-    EventFlagSync* sync = ef_sync_alloc(eventFlag_ea);
-    if (!sync) {
-        printf("[cellSpurs] EventFlagInitialize: no free sync slots!\n");
-        return CELL_SPURS_TASK_ERROR_NOMEM;
-    }
 
     printf("[cellSpurs] EventFlagInitialize(clearMode=%u, direction=%u) flagEA=0x%08X taskset=0x%08X\n",
            clearMode, direction, eventFlag_ea, taskset_ea);
