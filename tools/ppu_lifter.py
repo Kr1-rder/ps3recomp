@@ -2363,6 +2363,17 @@ class PPULifter:
                     self.branch_targets.add(tgt)
                     return (f"if ({cond}) {{ g_trampoline_fn = "
                             f"(void(*)(void*)){self.prefix}func_{tgt:08X}; return; }}")
+                if mn.rstrip("+-a").endswith("l") and not self._outside_code(tgt):
+                    # b<cond>l: the direct twin of b<cond>ctrl, a call that comes
+                    # back here. LR is written whether or not it is taken.
+                    cond = self._branch_condition(mn, ops, insn.raw)
+                    lr = f"ctx->lr = 0x{insn.addr + 4:08X}; "
+                    if tgt == insn.addr + 4:
+                        return lr + f"(void)({cond}); /* {mn} to the next instruction: reads the PC */"
+                    func.calls.append(tgt)
+                    self.call_targets.add(tgt)
+                    return (lr + f"if ({cond}) {{ {self.prefix}func_{tgt:08X}(ctx); "
+                            "DRAIN_TRAMPOLINE(ctx); }")
                 if func.start_addr <= tgt < func.end_addr:
                     cond = self._branch_condition(mn, ops, insn.raw)
                     return f"if ({cond}) goto loc_{tgt:08X};"
