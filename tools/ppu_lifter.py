@@ -1015,6 +1015,21 @@ def _crval_to_c(val: str, mask: int, decl_a: str, a_expr: str, b_expr: str) -> s
     return " || ".join(conds)
 
 
+_CRW_FIELD_RE = re.compile(r"ctx->cr = \(ctx->cr & ~\(0xFu << \d+\)\)")
+_CRR_BITS_RE = re.compile(r"\(ctx->cr >> (\d+)\)")
+
+
+def _reads_cr_field(line: str, shift: int) -> bool:
+    """Whether a lifted line reads the CR field at bit `shift`: a test of any of
+    its four bits, or any form that is not a plain write of a whole field or a
+    test of a bit of another field (mfcr, the CR logic ops, mtcrf's merge)."""
+    rest = _CRW_FIELD_RE.sub("", line)
+    for m in _CRR_BITS_RE.finditer(rest):
+        if int(m.group(1)) // 4 == shift // 4:
+            return True
+    return "ctx->cr" in _CRR_BITS_RE.sub("", rest)
+
+
 def _fuse_cr(body_lines: list[str]) -> list[str]:
     out = []
     i = 0
@@ -1057,7 +1072,7 @@ def _fuse_cr(body_lines: list[str]) -> list[str]:
         safe = True
         for j in range(i + 2, tgt_idx + 1):
             lj = body_lines[j]
-            if re.search(r"ctx->cr", lj) and re.search(r"& ~\(0xFu", lj) is None and f">> {shift}" in lj:
+            if _reads_cr_field(lj, int(shift)):
                 safe = False
                 break
             if "func_" in lj or "ps3_indirect_call" in lj or "g_trampoline_fn" in lj or "lv2_syscall" in lj:
@@ -1080,7 +1095,7 @@ def _fuse_cr(body_lines: list[str]) -> list[str]:
                     killed = False
                     continue
                 writes = f"& ~(0xFu << {shift})" in lj
-                reads = "ctx->cr" in lj and f">> {shift})" in lj
+                reads = _reads_cr_field(lj, int(shift))
                 if reads and not killed:
                     safe = False
                     break
