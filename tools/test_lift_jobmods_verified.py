@@ -109,6 +109,16 @@ def run(*argv, env=None):
     return r
 
 
+# brsl $5, .+4; ai $5, $5, 8; bid $5: the SDK's "interrupts off, go on at the next instruction". The code after it is
+# reached by that jump alone, and the code's end lies past it.
+sys.path.insert(0, str(ROOT / "tools"))
+import lift_jobmods  # noqa: E402
+def bid(ra): return (0x1A8 << 21) | (0x20 << 14) | (ra << 7)
+C = module([BI_R0, brsl(0x34, 0x38, 5), ai(5, 5, 8), bid(5), il(3, 1), BI_R0, 0x12345678], tag=0x30)
+check(lift_jobmods.module_code_end(C, "c") == BASE + 0x48, "code after a jump to a constant is the module's code")
+D = module([BI_R0, brsl(0x34, 0x38, 5), ai(5, 6, 8), bid(5), il(3, 1), BI_R0, 0x12345678], tag=0x30)
+check(lift_jobmods.module_code_end(D, "d") == BASE + 0x40, "a computed jump is still not followed")
+
 env = {k: v for k, v in os.environ.items() if k != "LBP_JOBMOD_EXTRA_FUNCS"}
 with tempfile.TemporaryDirectory(prefix="lift-jobmods-verified-") as tmp:
     tmp = Path(tmp)
