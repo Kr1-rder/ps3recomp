@@ -1,7 +1,7 @@
 /* The unlock file is replaced in one step: a save that fails keeps the one from before.
  * clang -std=gnu17 -I include libs/network/tests/test_trophy_save.c libs/network/trophy_set.c
  *   -Wl,-dead_strip -o /tmp/test_trophy_save && /tmp/test_trophy_save
- * (on Linux: no -dead_strip) */
+ * (on Linux: -ffunction-sections -fdata-sections -Wl,--gc-sections) */
 #include "../sceNpTrophy.c"
 #include <assert.h>
 uint8_t* vm_base;
