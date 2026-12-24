@@ -14681,21 +14681,20 @@ static struct {
 } s_rf;
 
 /* A resource the open command list may still reference is released only after
- * that list has run: off_rt_get and off_ds_get replace surfaces from the
- * prepass, which recording ahead runs after earlier draws are recorded. */
+ * that list has run, at the next rf_open: off_rt_get and off_ds_get replace
+ * surfaces from the prepass, which recording ahead runs after earlier draws are
+ * recorded. It was so only while recording ahead: a batch render_frame opens
+ * itself (a short one, one with legacy records) released them at once, with
+ * the list that uses them not yet executed. */
 static IUnknown* s_rf_dead[256];
 static int s_rf_dead_n;
 static void rf_release(void* p)
 {
     IUnknown* u = (IUnknown*)p;
     if (!u) return;
-    if (s_rf.open) {
-        if (s_rf_dead_n < (int)(sizeof s_rf_dead / sizeof s_rf_dead[0])) { s_rf_dead[s_rf_dead_n++] = u; return; }
-        static int _n = 0;
-        if (PS3_LOG_FIRST(_n, 2)) fprintf(stderr, "[D3D12] deferred-release list full; leaking%c", 10);
-        return;
-    }
-    u->lpVtbl->Release(u);
+    if (s_rf_dead_n < (int)(sizeof s_rf_dead / sizeof s_rf_dead[0])) { s_rf_dead[s_rf_dead_n++] = u; return; }
+    static int _n = 0;
+    if (PS3_LOG_FIRST(_n, 2)) fprintf(stderr, "[D3D12] deferred-release list full; leaking%c", 10);
 }
 static void rf_release_dead(void)
 {
