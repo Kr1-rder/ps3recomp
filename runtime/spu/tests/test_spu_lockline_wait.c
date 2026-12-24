@@ -9,6 +9,8 @@
 #include "../spu_coherency.c"
 
 void spu_ch_wake(spu_context* ctx) { (void)ctx; }
+volatile int g_spu_rt_turn = 1;
+int spu_rt_follows(int which) { (void)which; return 0; }
 
 static atomic_int waiting;
 static double waiter_cpu, waiter_wall;
