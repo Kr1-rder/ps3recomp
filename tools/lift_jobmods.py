@@ -571,6 +571,10 @@ def lift_engine_elf(args, register_c):
     emit_register_verified(manifest, code, register_c, args.symbol_prefix)
     tot_unsup = sum(m["unsupported"] for m in manifest)
     print(f"\nLifted {len(manifest)} module(s), {tot_unsup} total unsupported instruction(s)")
+    failed = [t[0] for t in todo if t[0] not in code]
+    if failed:   # not a stop: the game runs, these modules slower. Said last, where it is seen.
+        print(f"WARNING: {len(failed)} module(s) did not lift and will be interpreted: " + ", ".join(failed),
+              file=sys.stderr)
     print(f"Manifest: {os.path.join(args.out, 'jobmods_manifest.json')}")
     insn_patches_check()
 
