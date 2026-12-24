@@ -25,6 +25,7 @@
 #include "ps3emu/cpu_place.h"
 #include "rsx_fsr1.h"
 #include "rsx_panel.h"
+#include "rsx_look.h"
 #include "rsx_smaa.h"
 #include "ps3emu/thread_name.h"
 #include "rsx_d3d12_backend.h"
@@ -5099,7 +5100,8 @@ static void wait_for_gpu_once(void)
 #define PP_SLOT_HUD_N    36u
 #define PP_SLOT_UP(out, fi) (40u + 3u * ((out) * FRAME_COUNT + (fi)))   /* the upscaler's output, the frame, the picture */
 #define PP_SLOT_GRADE(out) (40u + 6u * FRAME_COUNT + (out))   /* the upscaler's output as a UAV, for the grade (s_grade) */
-#define PP_SRV_SLOTS     (42u + 6u * FRAME_COUNT)
+#define PP_SLOT_LOOK     (42u + 6u * FRAME_COUNT)   /* a port's own menu and questions (rsx_look.h) */
+#define PP_SRV_SLOTS     (43u + 6u * FRAME_COUNT)
 _Static_assert(PP_SLOT_AA_OUT < 8u && PP_SLOT_AA_W + 3u <= 20u && PP_SLOT_AA_N(FRAME_COUNT) <= PP_SLOT_HUD,
                "pp_srv_heap: the SMAA tables of FRAME_COUNT display targets overlap");
 
@@ -7095,6 +7097,133 @@ static void ovm_render(const PS3MenuView* m, u32 font_px, u32* pw, u32* ph)
     *ph = (u32)H;
 }
 
+/* A port's own look for the menu and the questions (rsx_look.h): painted into a texture of its own, larger than the
+ * overlay's band. Nothing here is made until a port with a look first shows one of them. */
+#define OVL_W 1088u     /* its rows are a multiple of 256 bytes */
+#define OVL_H 1280u
+#define OVL_DIM 8u      /* the corner that holds the dimming */
+static const RsxLook* s_look;
+static struct {
+    ID3D12Resource* tex;
+    ID3D12Resource* up[FRAME_COUNT];
+    unsigned char* ptr[FRAME_COUNT];
+    int ready, failed;
+    unsigned shown;             /* the state painted; dlg says of which of the two */
+    int dlg, painted;
+    u32 lines;
+    int w, h;
+} s_ovl;
+
+void rsx_look_set(const RsxLook* look) { s_look = look; }
+
+static int ovl_init(void)
+{
+    if (s_ovl.tex || s_ovl.failed) return !s_ovl.failed;
+    s_ovl.failed = 1;
+    D3D12_HEAP_PROPERTIES hp = {0};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = {0};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = OVL_W;
+    rd.Height = OVL_H;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rd.SampleDesc.Count = 1;
+    if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void**)&s_ovl.tex)))
+        return 0;
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC ub = {0};
+    ub.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    ub.Width = (u64)OVL_W * 4 * OVL_H;
+    ub.Height = 1; ub.DepthOrArraySize = 1; ub.MipLevels = 1; ub.SampleDesc.Count = 1;
+    ub.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    for (u32 i = 0; i < FRAME_COUNT; i++) {
+        D3D12_RANGE none = {0, 0};
+        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &ub,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&s_ovl.up[i])) ||
+            FAILED(s_ovl.up[i]->lpVtbl->Map(s_ovl.up[i], 0, &none, (void**)&s_ovl.ptr[i])))
+            return 0;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    s_d3d.pp_srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.pp_srv_heap, &h);
+    h.ptr += PP_SLOT_LOOK * s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+        s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_ovl.tex, NULL, h);
+    s_ovl.failed = 0;
+    return 1;
+}
+
+/* The question (dlg) or the menu, painted and on its way to the texture if it has changed. 0: the port has no look for
+ * it, or it was not painted. */
+static int ovl_paint(u32 fi, unsigned dlg, unsigned menu)
+{
+    static uint32_t* image;
+    static PS3SysDialog d;
+    static PS3MenuView m;
+    if (!s_look || !(dlg ? (void*)s_look->question : (void*)s_look->menu) || !ovl_init()) return 0;
+    const unsigned state = dlg ? dlg : menu;
+    if (s_ovl.shown == state && s_ovl.dlg == (dlg != 0) && s_ovl.lines == s_d3d.bb_h) return s_ovl.painted;
+    if (!image && !(image = (uint32_t*)malloc((size_t)OVL_W * OVL_H * 4))) return 0;
+    if (!(dlg ? ps3_sysdlg_view(&d) : ps3_menu_view(&m))) return 0;     /* it closed just now */
+    memset(image, 0, (size_t)OVL_W * OVL_H * 4);
+    const int maxw = OVL_W - 2 * OVL_DIM, maxh = OVL_H - 2 * OVL_DIM;
+    int w = 0, h = 0;
+    const int ok = dlg ? s_look->question(&d, s_d3d.bb_h, image, OVL_W, maxw, maxh, &w, &h)
+                       : s_look->menu(&m, s_d3d.bb_h, image, OVL_W, maxw, maxh, &w, &h);
+    s_ovl.shown = state;
+    s_ovl.dlg = dlg != 0;
+    s_ovl.lines = s_d3d.bb_h;
+    s_ovl.w = w;
+    s_ovl.h = h;
+    s_ovl.painted = ok && w > 0 && h > 0 && w <= maxw && h <= maxh;
+    if (!s_ovl.painted) return 0;
+    for (u32 y = OVL_H - OVL_DIM; y < OVL_H; y++)
+        for (u32 x = OVL_W - OVL_DIM; x < OVL_W; x++) image[(size_t)y * OVL_W + x] = 0x73000000u;   /* 45% black */
+    memcpy(s_ovl.ptr[fi], image, (size_t)OVL_W * OVL_H * 4);
+
+    ID3D12GraphicsCommandList* const cl = s_d3d.cmd_list;
+    pp_barrier(s_ovl.tex, s_ovl.ready ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON,
+               D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dl = {0}, sl = {0};
+    dl.pResource = s_ovl.tex;
+    dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    sl.pResource = s_ovl.up[fi];
+    sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sl.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sl.PlacedFootprint.Footprint.Width = OVL_W;
+    sl.PlacedFootprint.Footprint.Height = OVL_H;
+    sl.PlacedFootprint.Footprint.Depth = 1;
+    sl.PlacedFootprint.Footprint.RowPitch = OVL_W * 4;
+    cl->lpVtbl->CopyTextureRegion(cl, &dl, 0, 0, 0, &sl, NULL);
+    pp_barrier(s_ovl.tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    s_ovl.ready = 1;
+    return 1;
+}
+
+/* The window dimmed, and it in the middle, a texel to a pixel. After ov_draw has set the overlay's pipeline. */
+static void ovl_put(void)
+{
+    ID3D12GraphicsCommandList* const cl = s_d3d.cmd_list;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv;
+    s_d3d.pp_srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.pp_srv_heap, &srv);
+    srv.ptr += PP_SLOT_LOOK * s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+        s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, srv);
+    const float du = 1.0f - (float)OVL_DIM * 0.5f / (float)OVL_W, dv = 1.0f - (float)OVL_DIM * 0.5f / (float)OVL_H;
+    const float dim[16] = { -1.0f, 1.0f, 1.0f, -1.0f, du, dv, du, dv };
+    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, dim, 0);
+    cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
+    const float bw = (float)s_d3d.bb_w, bh = (float)s_d3d.bb_h, w = (float)s_ovl.w, h = (float)s_ovl.h;
+    const float x = floorf((bw - w) * 0.5f), y = floorf((bh - h) * 0.5f);
+    const float c[16] = {
+        x / bw * 2.0f - 1.0f, 1.0f - y / bh * 2.0f, (x + w) / bw * 2.0f - 1.0f, 1.0f - (y + h) / bh * 2.0f,
+        0.0f, 0.0f, w / (float)OVL_W, h / (float)OVL_H };
+    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, c, 0);
+    cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
+}
+
 static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
 {
     if (!s_d3d.ov_pso) return;
@@ -7128,6 +7257,7 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     const unsigned dlg = ps3_sysdlg_state();   /* a system question up: nonzero, and changes as it does */
     const unsigned menu = dlg ? 0u : ps3_menu_state();   /* the settings menu, the same way; a question first */
     if (!panel && !item[1] && !ind && !tro && !dlg && !menu) return;
+    const int look = (dlg || menu) && ovl_paint(fi, dlg, menu);   /* the port draws it itself */
 
     /* Text the window's height can read: the message 1/40 of it (14 to 40
      * pixels), the panel 1/60 (12 to 28). */
@@ -7177,7 +7307,9 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     static PS3MenuView s_menu_view;
     static unsigned menu_shown;
     static u32 menu_px, mw, mh;
-    if (dlg) {
+    if (look) {
+        dlg_shown = menu_shown = 0;
+    } else if (dlg) {
         if (dlg != dlg_shown || dlg_px != font_px) {
             if (ps3_sysdlg_view(&s_dlg_view)) ovd_render(&s_dlg_view, font_px, &dw, &dh);
             dlg_shown = dlg;
@@ -7202,7 +7334,7 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
         }
         memcpy(s_d3d.ov_up_ptr[fi] + (size_t)OVD_Y0 * OV_W * 4, s_ovd_img, sizeof s_ovd_img);
     }
-    const int band = dlg || menu;   /* the question's band is up, for either */
+    const int band = (dlg || menu) && !look;   /* the question's band is up, for either */
     int whole = 0;
     if (panel_due || font_px != shown_px || strcmp(shown[0], item[0] ? item[0] : "") ||
         strcmp(shown[1], item[1] ? item[1] : "")) {
@@ -7319,6 +7451,7 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
         cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, c, 0);
         cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
     }
+    if (look) ovl_put();
 }
 
 /* The overlay's texture, uploads and pipeline; part of pp_init. Without them
@@ -23430,6 +23563,10 @@ void rsx_d3d12_backend_shutdown(void)
         if (s_d3d.ov_tex) s_d3d.ov_tex->lpVtbl->Release(s_d3d.ov_tex);
         for (u32 i = 0; i < FRAME_COUNT; i++)
             if (s_d3d.ov_up[i]) s_d3d.ov_up[i]->lpVtbl->Release(s_d3d.ov_up[i]);
+        if (s_ovl.tex) s_ovl.tex->lpVtbl->Release(s_ovl.tex);
+        for (u32 i = 0; i < FRAME_COUNT; i++)
+            if (s_ovl.up[i]) s_ovl.up[i]->lpVtbl->Release(s_ovl.up[i]);
+        memset(&s_ovl, 0, sizeof s_ovl);
         if (s_d3d.shot_buf) s_d3d.shot_buf->lpVtbl->Release(s_d3d.shot_buf);
         for (int i = 0; i < 3; i++)
             if (s_d3d.aa_pso[i]) s_d3d.aa_pso[i]->lpVtbl->Release(s_d3d.aa_pso[i]);
