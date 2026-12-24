@@ -33,6 +33,45 @@ static void reserve(uint32_t ea) {
     assert(spu_mfc_atomic(&peer,MFC_GETLLAR_CMD));assert(peer.resv_valid);
     peer.event_status=0;
 }
+/* SDCRT, SDCRTST, SDCRST and SDCRF only hint at caches: they complete and move nothing. */
+static void hints_move_nothing(uint32_t ea) {
+    const uint32_t cmds[]={0x80,0x81,0x8D,0x8F};
+    for(unsigned i=0;i<4;i++) {
+        prepare(ea,256);memset(guest+ea,0x55,256);
+        spu_wrch(&writer,MFC_Cmd,spu_splat_u32(cmds[i]));
+        for(uint32_t k=0;k<256;k++)assert(guest[ea+k]==0x55);
+        assert(!memcmp(writer.ls,expected_ls,SPU_LS_SIZE));
+        assert(mfc_for(&writer)->tag_completed&(1u<<11));
+    }
+}
+/* The low 7 bits of an atomic's local-store address are ignored: at the last byte of the local
+ * store the line is the last line, not 127 bytes past the end. */
+static void atomics_align_lsa(uint32_t ea) {
+    for(uint32_t i=0;i<128;i++)guest[ea+i]=(uint8_t)(i+1);
+    memset(writer.ls,0xA5,SPU_LS_SIZE);
+    const u128 r0=writer.gpr[0];const uint32_t st=writer.status;
+    writer.mfc_eah=0;writer.mfc_eal=ea;writer.mfc_lsa=SPU_LS_SIZE-1;
+    spu_wrch(&writer,MFC_Cmd,spu_splat_u32(MFC_GETLLAR_CMD));
+    for(uint32_t i=0;i<128;i++)assert(writer.ls[SPU_LS_SIZE-128+i]==i+1);
+    assert(writer.ls[SPU_LS_SIZE-129]==0xA5);
+    assert(!memcmp(&r0,&writer.gpr[0],16)&&st==writer.status);
+    writer.ls[SPU_LS_SIZE-128]=0x99;
+    spu_wrch(&writer,MFC_Cmd,spu_splat_u32(MFC_PUTLLC_CMD));
+    assert(writer.atomic_stat==0&&guest[ea]==0x99&&guest[ea+127]==128);
+}
+/* The micro-step's links, like spu_interp.c's: the address in word 0, zeros after it. A bisled
+ * with no event pending writes its link and goes on. */
+static void microstep_links(void) {
+    const u128 junk=spu_splat_u32(0xDEADBEEF);
+    writer.event_status=writer.event_mask=0;
+    writer.gpr[5]=spu_splat_u32(0x3000);writer.gpr[6]=writer.gpr[7]=junk;
+    be32(writer.ls+0x2000,(0x1ABu<<21)|(5u<<7)|6u);   /* bisled r6,r5 */
+    be32(writer.ls+0x2004,(0x1A9u<<21)|(5u<<7)|7u);   /* bisl r7,r5 */
+    writer.pc=0x2000;
+    assert(spu_smc_microstep(&writer)==1&&writer.pc==0x3000);
+    assert(writer.gpr[6]._u32[0]==0x2004&&!writer.gpr[6]._u32[1]&&!writer.gpr[6]._u32[3]);
+    assert(writer.gpr[7]._u32[0]==0x2008&&!writer.gpr[7]._u32[1]&&!writer.gpr[7]._u32[3]);
+}
 int main(void) {
     const uint32_t ea=0x20000;
     spu_context_init(&writer,0);writer.image_id=-1;
@@ -101,6 +140,9 @@ int main(void) {
     writer.list_stall_mask=0;
     spu_coh_unregister(&first_peer);spu_coh_unregister(&peer);
     spu_mfc_release(&first_peer);spu_mfc_release(&peer);spu_mfc_release(&writer);
+    hints_move_nothing(ea);
+    atomics_align_lsa(ea);
+    microstep_links();
     puts("PASS: SDCRZ real channels/encoded interpreter, full zero range, no LS operand, peer reservation invalidation and zero-to-zero notifications, unaffected neighbor");
     return 0;
 }

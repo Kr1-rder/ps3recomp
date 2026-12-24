@@ -814,7 +814,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         return 0;
 
     uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
-    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK & ~(MFC_ATOMIC_LINE - 1u);   /* the MFC ignores the low 7 bits */
     uint8_t* ls  = &ctx->ls[lsa];
     uint8_t* mem = vm_base + ea;
     if (cmd != MFC_GETLLAR_CMD && spu_sig_trace_hit(ea)) {   /* SPU_SIG_TRACE */
@@ -1308,7 +1308,7 @@ static SPU_CH_NOINLINE int spu_atomic_lean(spu_context* ctx, uint32_t cmd)
         return 0;
     const uint32_t ea = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
     if (!mfc_ea_range_committed(ea, MFC_ATOMIC_LINE)) return 0;
-    uint8_t* ls = &ctx->ls[ctx->mfc_lsa & SPU_LS_MASK];
+    uint8_t* ls = &ctx->ls[ctx->mfc_lsa & SPU_LS_MASK & ~(MFC_ATOMIC_LINE - 1u)];
     uint8_t* mem = vm_base + ea;
     if (cmd == MFC_GETLLAR_CMD) {
         spu_llar_backoff(ctx, ea);
@@ -3410,6 +3410,7 @@ static int spu_smc_microstep(spu_context* ctx)
     const int ldst_fast = g_spu_ls_watch_n == 0 && g_spu_ls_probe == 0 &&
                           g_spu_smc_watch == 0 && ctx->image_id != 2;
     for (int steps = 0; steps < 4096; steps++) {
+        pc &= SPU_LS_MASK;                    /* the local store wraps */
         if (ldst_fast) {
             for (; steps < 4096; steps++, pc = (pc + 4) & SPU_LS_MASK) {
                 uint32_t wf;
@@ -3447,14 +3448,18 @@ static int spu_smc_microstep(spu_context* ctx)
 
         if (op11 == 0x1A8 || op11 == 0x1A9 || op11 == 0x1AA || op11 == 0x1AB) {
             /* bi / bisl / iret / bisled (+E/D interrupt bits) */
-            if (op11 == 0x1AB &&                       /* bisled: only on event */
-                (ctx->event_status & ctx->event_mask) == 0) { pc += 4; continue; }
+            if (op11 == 0x1AB &&                       /* bisled: only on event, the link either way */
+                (ctx->event_status & ctx->event_mask) == 0) {
+                ctx->gpr[rt] = spu_link((pc + 4) & SPU_LS_MASK);
+                pc = (pc + 4) & SPU_LS_MASK;
+                continue;
+            }
             if (w & 0x40000) ctx->int_enable = 1;
             else if (w & 0x80000) ctx->int_enable = 0;
             uint32_t tgt = (op11 == 0x1AA) ? ctx->srr0
                                            : ctx->gpr[ra]._u32[0];
             if (op11 == 0x1A9 || op11 == 0x1AB)
-                ctx->gpr[rt] = spu_splat_u32(pc + 4);
+                ctx->gpr[rt] = spu_link((pc + 4) & SPU_LS_MASK);
             ctx->pc = tgt & SPU_LS_MASK & ~3u;
             g_spu_trampoline_fn = spu_indirect_branch;
             return 1;
@@ -3482,7 +3487,7 @@ static int spu_smc_microstep(spu_context* ctx)
                          ? ((uint32_t)i16 << 2)
                          : (pc + ((uint32_t)i16 << 2));
             if (op9 == 0x066 || op9 == 0x062)
-                ctx->gpr[rt] = spu_splat_u32(pc + 4);
+                ctx->gpr[rt] = spu_link((pc + 4) & SPU_LS_MASK);
             ctx->pc = tgt & SPU_LS_MASK & ~3u;
             g_spu_trampoline_fn = spu_indirect_branch;
             return 1;
@@ -3724,7 +3729,7 @@ static int spu_smc_memo_run(spu_context* ctx, const spu_smc_memo_ent* m)
     else if (w & 0x80000) ctx->int_enable = 0;
     const uint32_t tgt = ctx->gpr[(w >> 7) & 0x7F]._u32[0];
     if ((w >> 21) == 0x1A9)                                                  /* bisl */
-        ctx->gpr[w & 0x7F] = spu_splat_u32(m->pc + 4u * m->nops + 4u);
+        ctx->gpr[w & 0x7F] = spu_link((m->pc + 4u * m->nops + 4u) & SPU_LS_MASK);
     ctx->pc = tgt & SPU_LS_MASK & ~3u;
     g_spu_trampoline_fn = spu_indirect_branch;
     return 1;
