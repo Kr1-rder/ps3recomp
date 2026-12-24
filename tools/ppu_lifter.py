@@ -1402,11 +1402,11 @@ class PPULifter:
         # in the function, so the "restore" was rewritten to a register snapshot
         # taken at entry -> r30 got a garbage word0 -> exponent wrong -> k=INT_MAX
         # -> __pow5mult spun forever (vkcube's blank window / any printf("%f")).
-        _write_counts = Counter()
+        _write_counts = Counter()       # by offset, a number: the text has two spellings
         for _l in func.body_lines:
             _wm = _CS_ANY_STORE_RE.search(_l)
             if _wm:
-                _write_counts[_wm.group(1)] += 1
+                _write_counts[int(_wm.group(1), 0)] += 1
         # A genuine callee-save SAVE stores the CALLER's register value, so it
         # must happen before the body ever redefines that register. A single
         # `std rN, X(r1)` AFTER rN was redefined is a SPILL of a live value --
@@ -1445,7 +1445,7 @@ class PPULifter:
             _sm = re.search(r'vm_write\d+\(ctx->gpr\[(\d+)\] \+ (-?(?:0x)?[0-9a-fA-F]+)', _l)
             if _sm and int(_sm.group(1)) in _fp:
                 try:
-                    _write_counts[hex(_fp[int(_sm.group(1))] + int(_sm.group(2), 0))] += 1
+                    _write_counts[_fp[int(_sm.group(1))] + int(_sm.group(2), 0)] += 1
                 except ValueError:
                     pass
             _am2 = re.match(r'\s*ctx->gpr\[(\d+)\] = ctx->gpr\[1\] \+ \(int64_t\)\((-?(?:0x)?[0-9a-fA-F]+)\);', _l)
@@ -1456,7 +1456,7 @@ class PPULifter:
                     _fp.pop(int(_am2.group(1)), None)
                 continue
             _cp = (re.match(r'\s*ctx->gpr\[(\d+)\] = ppc_rldicl\(ctx->gpr\[(\d+)\], 0, 32\);', _l)
-                   or re.match(r'\s*ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] \| ctx->gpr\[\];', _l))
+                   or re.match(r'\s*ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] \| ctx->gpr\[\2\];', _l))
             if _cp:
                 _d, _s2 = int(_cp.group(1)), int(_cp.group(2))
                 if _s2 in _fp: _fp[_d] = _fp[_s2]
@@ -1468,7 +1468,7 @@ class PPULifter:
         _saved_slots = set()
         for _i, _l in enumerate(func.body_lines):
             _m = _CS_SAVE_RE.search(_l)
-            if (_m and _write_counts[_m.group(1)] == 1
+            if (_m and _write_counts[int(_m.group(1), 0)] == 1
                     and _i <= _first_def.get(int(_m.group(2)), 1 << 30)):
                 _saved_slots.add((_m.group(1), _m.group(2)))
         # Frame offsets whose address is computed into a register (addi rN,r1,off):
@@ -1516,7 +1516,7 @@ class PPULifter:
                 if (_off, _m.group(1)) in _saved_slots:
                     _reg_snap.add(_reg)
                     func.body_lines[_i] = f"    ctx->gpr[{_reg}] = _cs_{_reg};"
-                elif (not _has_stdu and _write_counts[_off] == 0 and not _off_escapes(_off)
+                elif (not _has_stdu and _write_counts[int(_off, 0)] == 0 and not _off_escapes(_off)
                         and _reg not in _reg_snap
                         and _is_epilogue_restore(func.body_lines, _i, _reg, _off)
                         and _mem_snap.setdefault(_reg, _off) == _off):
