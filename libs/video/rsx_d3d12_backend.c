@@ -5048,6 +5048,19 @@ static int fence_reuse(void)
     if (v < 0) v = getenv("D3D12_FENCE_REUSE") ? 1 : 0;
     return v;
 }
+/* Waits up to ms for the fence to reach v, which fence_event was asked to tell; 1 when it has. The event alone does not
+ * say so: a wait that ran out leaves its own request behind, and when the GPU gets there after all, that sets the event
+ * for whoever waits next. That wait then ended at once, with its batch still running. */
+static int fence_wait(u64 v, DWORD ms)
+{
+    const ULONGLONG end = GetTickCount64() + ms;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        const DWORD r = WaitForSingleObject(s_d3d.fence_event, now < end ? (DWORD)(end - now) : 0);
+        if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= v) return 1;
+        if (r != WAIT_OBJECT_0) return 0;
+    }
+}
 static void wait_for_gpu_once(void)
 {
     u32 fi = s_d3d.frame_index;
@@ -5067,7 +5080,7 @@ static void wait_for_gpu_once(void)
          * carry on (subsequent D3D calls fail visibly but the game keeps
          * running headless). */
         for (int tries = 0; tries < 3; tries++) {
-            if (WaitForSingleObject(s_d3d.fence_event, 2000) != WAIT_TIMEOUT)
+            if (fence_wait(v, 2000))
                 return;
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
@@ -8409,7 +8422,7 @@ static void move_to_next_frame(void)
     if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[s_d3d.frame_index]) {
         s_d3d.fence->lpVtbl->SetEventOnCompletion(
             s_d3d.fence, s_d3d.fence_values[s_d3d.frame_index], s_d3d.fence_event);
-        if (WaitForSingleObject(s_d3d.fence_event, 2000) == WAIT_TIMEOUT) {
+        if (!fence_wait(s_d3d.fence_values[s_d3d.frame_index], 2000)) {
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
             s_stuck_fence = got + 1;
