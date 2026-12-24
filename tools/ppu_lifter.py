@@ -2073,7 +2073,7 @@ class PPULifter:
                     body = " ".join(
                         f"vm_write32(_ea + {4*(r-first)}, (uint32_t)ctx->gpr[{r}]);"
                         for r in range(first, 32))
-                return (f"{{ uint64_t _ea = ctx->gpr[{base}] + {disp}; {body} }}")
+                return (f"{{ uint64_t _ea = {_mem_base(base)} + {disp}; {body} }}")
             return f"/* {mn} unhandled operands: {insn.operands} */;"
 
         # ------- Stores -------
@@ -2123,7 +2123,7 @@ class PPULifter:
             rd_i = _reg_idx(ops[0])
             disp, base = _disp_base(ops[1])
             if disp is not None:
-                return f"ctx->gpr[{rd_i}] = (int64_t)(int32_t)vm_read32(ctx->gpr[{base}] + {disp});"
+                return f"ctx->gpr[{rd_i}] = (int64_t)(int32_t)vm_read32({_mem_base(base)} + {disp});"
 
         # ------- Indexed Stores -------
         idx_store_map = {
@@ -2538,10 +2538,10 @@ class PPULifter:
             disp, base = _disp_base(ops[1])
             if disp is not None:
                 if mn in ("lfs", "lfsu"):
-                    line = (f"{{ uint32_t tmp = vm_read32(ctx->gpr[{base}] + {disp}); "
+                    line = (f"{{ uint32_t tmp = vm_read32({_mem_base(base)} + {disp}); "
                             f"float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[{frd}] = ftmp; }}")
                 else:
-                    line = (f"{{ uint64_t tmp = vm_read64(ctx->gpr[{base}] + {disp}); "
+                    line = (f"{{ uint64_t tmp = vm_read64({_mem_base(base)} + {disp}); "
                             f"memcpy(&ctx->fpr[{frd}], &tmp, 8); }}")
                 if mn.endswith("u"):
                     line += f" ctx->gpr[{base}] += {disp};"
@@ -2558,10 +2558,10 @@ class PPULifter:
                 # idioms and any stored double). [ps3recomp fork JonathanDC64 eb5451b3]
                 if mn in ("stfs", "stfsu"):
                     line = (f"{{ float ftmp = (float)ctx->fpr[{frs}]; uint32_t tmp; "
-                            f"memcpy(&tmp, &ftmp, 4); vm_write32(ctx->gpr[{base}] + {disp}, tmp); }}")
+                            f"memcpy(&tmp, &ftmp, 4); vm_write32({_mem_base(base)} + {disp}, tmp); }}")
                 else:
                     line = (f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); "
-                            f"vm_write64(ctx->gpr[{base}] + {disp}, tmp); }}")
+                            f"vm_write64({_mem_base(base)} + {disp}, tmp); }}")
                 if mn.endswith("u"):
                     line += f" ctx->gpr[{base}] += {disp};"
                 return line
