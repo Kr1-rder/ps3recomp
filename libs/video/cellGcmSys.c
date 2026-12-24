@@ -1880,6 +1880,8 @@ static void nv3089_blit(void)
          * incidental small transfer. */
         { int _sl = (s_nv3089.src_dma != 0xFEED0001u);
           int _dl = (s_gcm2d.dst_dma  != 0xFEED0001u);
+          static int _g = 0;
+          if (PS3_LOG_FIRST(_g, 32))
           printf("[NV3089] SKIPPED fmt=0x%X  %ux%u  src=0x%08X(pitch %u,%s) -> dst=0x%08X(pitch %u,%s) at %u,%u%c",
                  f, out_w, out_h,
                  cellGcmResolveLocated(_sl, s_nv3089.in_off), in_pitch, _sl?"LOCAL":"MAIN",
