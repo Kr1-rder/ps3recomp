@@ -70,6 +70,10 @@ void rsx_d3d12_backend_overlay_ppu_wait(unsigned long long (*fn)(void));
  * starts. family: its name, a string that lives as long as the process. Segoe UI without it. */
 void rsx_d3d12_backend_overlay_font(const void* ttf, unsigned size, const wchar_t* family);
 
+/* What Esc does in the game, in place of system.esc_quits, while no menu or question is up: called on the window's thread
+ * once a press, so it must not wait. NULL: as the setting says. */
+void rsx_d3d12_backend_on_esc(void (*fn)(void));
+
 /* A trophy's notice at the top centre of the picture for six seconds, after any before it: caption over the
  * trophy's name (both UTF-8), in the colour of grade (1 platinum, 2 gold, 3 silver, 4 bronze), beside its
  * picture icon, w x h straight-alpha RGBA (copied; NULL for none). Any thread; up to eight wait their turn. */

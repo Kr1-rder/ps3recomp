@@ -5,7 +5,8 @@
  * over the game, as the PS3's in-game XMB opens over a title. While it is up the title's pad reads come back with
  * nothing pressed (cellPad asks ps3_menu_active), so neither the keyboard nor a controller reaches the game, and the
  * title keeps running behind it. Up and Down pick a setting, Left and Right change it, Enter, Esc or the key again
- * close it; on a controller the D-pad and the confirm and back buttons do the same once it is open.
+ * close it; on a controller the D-pad and the confirm and back buttons do the same once it is open. Up and Down held,
+ * on the D-pad or the left stick, go on through the list.
  *
  * Two kinds of setting:
  *   live         the renderer can change it while the game runs: it registers an apply callback, called with the
@@ -34,9 +35,10 @@
 extern "C" {
 #endif
 
-#define PS3_MENU_MAX_ITEMS  32
+#define PS3_MENU_MAX_ITEMS  64
 #define PS3_MENU_MAX_VALUES 16
-#define PS3_MENU_ROWS       (PS3_MENU_MAX_ITEMS + 2)   /* the items and the two headings */
+#define PS3_MENU_MAX_GROUPS 8
+#define PS3_MENU_ROWS       (PS3_MENU_MAX_ITEMS + PS3_MENU_MAX_GROUPS + 1)   /* the items and the headings */
 
 /* A live setting's new value (one of the item's values); called on the thread that changed it (the window's, or a
  * pad reader's), so it must only store the value or post it to where it is used. */
@@ -50,6 +52,20 @@ typedef const char* (*PS3MenuGet)(void);
  * Returns the item's index, or -1 (the list is full, the arguments are bad, or section.key is already in it). */
 int ps3_menu_add(const char* section, const char* key, const char* label, const char* const* values,
                  const char* const* names, int n, const char* def, PS3MenuApply apply, PS3MenuGet get);
+
+/* Make an item (ps3_menu_add's index) one that does something once, such as leaving the game: its apply does it on the
+ * value that says so. Never written to the file, not changed by a key held down, back at its first value when the cursor
+ * leaves it, and Enter or the confirm button moves it on, as Right does, where on other rows they close the menu. */
+void ps3_menu_action(int item);
+
+/* The port's own headings, in the order shown, in place of the two kinds above: each with the settings under it, as
+ * "section.key" strings ending in NULL. A setting none names comes last, under "Other". Before the game runs; groups
+ * must live as long as the process. */
+typedef struct PS3MenuGroup {
+    const char* name;
+    const char* const* items;
+} PS3MenuGroup;
+void ps3_menu_groups(const PS3MenuGroup* groups, int n);
 
 /* The renderer can draw the menu. */
 void ps3_menu_drawn(void);

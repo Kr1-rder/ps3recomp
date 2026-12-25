@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define PN_GLAZE 0x14100Eu
@@ -17,12 +18,23 @@
 #define PN_SLOW  0xF0A03Cu   /* a slow frame, or 20-28 frames a second */
 #define PN_HITCH 0xFF4A36u   /* a hitch, or under 20 frames a second */
 
-#define PN_TEXT_W 640        /* the largest text it draws at once */
+#define PN_TEXT_W 1088       /* the largest text it draws at once */
 #define PN_TEXT_H 128
 
-typedef struct { uint32_t* px; int stride, w, h; } Canvas;
+/* The fonts at one scale and the image GDI draws them into: the panel and the menu are painted by different threads, so
+ * each has its own. */
+enum { F_BIG, F_MID, F_ROW, F_SMALL, F_BOLD, F_HEAD, F_COUNT };
+typedef struct {
+    HDC dc;
+    uint32_t* bits;
+    HFONT font[F_COUNT];
+    float at;
+} Type;
+
+typedef struct { uint32_t* px; int stride, w, h; Type* ty; } Canvas;
 
 static const wchar_t* s_family = L"Segoe UI";
+static const wchar_t* s_head;   /* the menu's and the questions' headings, NULL: s_family */
 void rsx_panel_font(const wchar_t* family) { if (family && *family) s_family = family; }
 
 /* rgb over one pixel at coverage t. */
@@ -57,16 +69,11 @@ static float noise(int a, int b)
 
 /* --- text: GDI draws it white on black, and its coverage is put on in the colour --- */
 
-enum { F_BIG, F_MID, F_ROW, F_SMALL, F_COUNT };
-static HDC s_dc;
-static uint32_t* s_bits;
-static HFONT s_font[F_COUNT];
-
-static int text_ready(float k)
+static int text_ready(Type* t, float k)
 {
-    static const float size[F_COUNT] = { 29.0f, 17.0f, 14.5f, 12.0f };
-    static float at;
-    if (!s_dc) {
+    static const float size[F_COUNT] = { 29.0f, 17.0f, 14.5f, 12.0f, 14.5f, 20.0f };
+    static const int weight[F_COUNT] = { FW_BOLD, FW_BOLD, FW_NORMAL, FW_NORMAL, FW_BOLD, FW_BOLD };
+    if (!t->dc) {
         BITMAPINFO bi;
         memset(&bi, 0, sizeof bi);
         bi.bmiHeader.biSize = sizeof bi.bmiHeader;
@@ -75,8 +82,8 @@ static int text_ready(float k)
         bi.bmiHeader.biPlanes = 1;
         bi.bmiHeader.biBitCount = 32;
         HDC dc = CreateCompatibleDC(NULL);
-        HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&s_bits, NULL, 0) : NULL;
-        if (!bmp || !s_bits) {
+        HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&t->bits, NULL, 0) : NULL;
+        if (!bmp || !t->bits) {
             if (dc) DeleteDC(dc);
             return 0;
         }
@@ -84,47 +91,58 @@ static int text_ready(float k)
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
         SetTextAlign(dc, TA_LEFT | TA_BASELINE);
-        s_dc = dc;
+        t->dc = dc;
     }
-    if (at != k) {
+    if (t->at != k) {
         for (int i = 0; i < F_COUNT; i++) {
-            HFONT f = CreateFontW(-px1(size[i], k), 0, 0, 0, i <= F_MID ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                  DEFAULT_PITCH | FF_SWISS, s_family);
+            HFONT f = CreateFontW(-px1(size[i], k), 0, 0, 0, weight[i], FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
+                                  i == F_HEAD && s_head ? s_head : s_family);
             if (!f) return 0;
-            SelectObject(s_dc, f);   /* off the old one, so that it can go */
-            if (s_font[i]) DeleteObject(s_font[i]);
-            s_font[i] = f;
+            SelectObject(t->dc, f);   /* off the old one, so that it can go */
+            if (t->font[i]) DeleteObject(t->font[i]);
+            t->font[i] = f;
         }
-        at = k;
+        t->at = k;
     }
     return 1;
 }
 
-static int text_width(int font, const char* s)
+/* s, UTF-8, as Windows wants it; how many characters. */
+static int widen(const char* s, wchar_t w[256])
 {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, w, 256);
+    if (n < 1) w[0] = 0;
+    return n < 1 ? 0 : n - 1;
+}
+
+static int text_width(const Canvas* c, int font, const char* s)
+{
+    wchar_t ws[256];
     SIZE sz = { 0, 0 };
-    SelectObject(s_dc, s_font[font]);
-    GetTextExtentPoint32A(s_dc, s, (int)strlen(s), &sz);
+    SelectObject(c->ty->dc, c->ty->font[font]);
+    GetTextExtentPoint32W(c->ty->dc, ws, widen(s, ws), &sz);
     return sz.cx;
 }
 
 /* s on the baseline y, from x; its width comes back. */
 static int text(const Canvas* c, int font, int x, int y, const char* s, uint32_t rgb)
 {
-    const int w = text_width(font, s), base = PN_TEXT_H * 3 / 4, edge = 4;
+    const HDC dc = c->ty->dc;
+    const int w = text_width(c, font, s), base = PN_TEXT_H * 3 / 4, edge = 4;
     const int tw = w + 2 * edge < PN_TEXT_W ? w + 2 * edge : PN_TEXT_W;
-    TEXTMETRICA tm;
-    GetTextMetricsA(s_dc, &tm);
+    wchar_t ws[256];
+    TEXTMETRICW tm;
+    GetTextMetricsW(dc, &tm);
     const int top = base > tm.tmAscent ? base - tm.tmAscent : 0;
     const int end = base + tm.tmDescent < PN_TEXT_H ? base + tm.tmDescent : PN_TEXT_H;
     RECT r = { 0, top, tw, end };
-    FillRect(s_dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
-    TextOutA(s_dc, edge, base, s, (int)strlen(s));
+    FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    TextOutW(dc, edge, base, ws, widen(s, ws));
     GdiFlush();
     for (int j = top; j < end; j++)
         for (int i = 0; i < tw; i++) {
-            const uint32_t cov = (s_bits[(size_t)j * PN_TEXT_W + i] >> 8) & 0xFF;
+            const uint32_t cov = (c->ty->bits[(size_t)j * PN_TEXT_W + i] >> 8) & 0xFF;
             if (cov) dot(c, x + i - edge, y + j - base, rgb, (float)cov / 255.0f);
         }
     return w;
@@ -132,7 +150,7 @@ static int text(const Canvas* c, int font, int x, int y, const char* s, uint32_t
 
 static void text_right(const Canvas* c, int font, int x1, int y, const char* s, uint32_t rgb)
 {
-    text(c, font, x1 - text_width(font, s), y, s, rgb);
+    text(c, font, x1 - text_width(c, font, s), y, s, rgb);
 }
 
 /* --- the ornaments --- */
@@ -209,13 +227,29 @@ static void graph(const Canvas* c, const RsxPanel* p, int x0, int x1, int y1, in
     }
 }
 
+/* Black glaze over the whole canvas, t of the picture behind it kept out, and a clay line inside its edge. */
+static void vase(const Canvas* c, float t, float k)
+{
+    const int line = px1(1.0f, k), in = px1(3.0f, k), w = c->w, h = c->h;
+    uint32_t glaze = 0;
+    const Canvas one = { &glaze, 1, 1, 1, NULL };
+    dot(&one, 0, 0, PN_GLAZE, t);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) c->px[(size_t)y * c->stride + x] = glaze;
+    fill(c, in, in, w - in, in + line, PN_CLAY, 0.9f);
+    fill(c, in, h - in - line, w - in, h - in, PN_CLAY, 0.9f);
+    fill(c, in, in + line, in + line, h - in - line, PN_CLAY, 0.9f);
+    fill(c, w - in - line, in + line, w - in, h - in - line, PN_CLAY, 0.9f);
+}
+
 /* --- the panel --- */
 
 void rsx_panel_paint(const RsxPanel* p, float k, uint32_t* rgba, int stride, int maxw, int maxh, int* pw, int* ph)
 {
     static const char* const label[RSX_PANEL_LOADS] = { "CPU", "GPU", "PPU", "SPU", "RSX" };
     *pw = *ph = 0;
-    if (!text_ready(k)) return;
+    static Type ty;
+    if (!text_ready(&ty, k)) return;
     char fps[16] = "--", ms[24] = "-- ms", val[16];
     if (p->fps > 0.0) {
         snprintf(fps, sizeof fps, "%.0f", p->fps < 999.0 ? p->fps : 999.0);
@@ -228,18 +262,9 @@ void rsx_panel_paint(const RsxPanel* p, float k, uint32_t* rgba, int stride, int
     int w = p->compact ? px(138.0f, k) : px(RSX_PANEL_W, k), h = p->compact ? px(32.0f, k) : y_foot + px(11.0f, k);
     if (w > maxw) w = maxw;
     if (h > maxh) h = maxh;
-    const Canvas c = { rgba, stride, w, h };
+    const Canvas c = { rgba, stride, w, h, &ty };
 
-    /* black glaze, most of the picture behind it kept out, and a clay line inside its edge */
-    uint32_t glaze = 0;
-    const Canvas one = { &glaze, 1, 1, 1 };
-    dot(&one, 0, 0, PN_GLAZE, 0.88f);
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++) rgba[(size_t)y * stride + x] = glaze;
-    fill(&c, in, in, w - in, in + line, PN_CLAY, 0.9f);
-    fill(&c, in, h - in - line, w - in, h - in, PN_CLAY, 0.9f);
-    fill(&c, in, in + line, in + line, h - in - line, PN_CLAY, 0.9f);
-    fill(&c, w - in - line, in + line, w - in, h - in - line, PN_CLAY, 0.9f);
+    vase(&c, 0.88f, k);
     *pw = w;
     *ph = h;
 
@@ -276,5 +301,146 @@ void rsx_panel_paint(const RsxPanel* p, float k, uint32_t* rgba, int stride, int
         snprintf(hint, sizeof hint, "%s: fold", p->key);
         text_right(&c, F_SMALL, x1, y_foot, hint, PN_CLAY);
     }
+}
+
+/* --- the settings menu and the system's questions: the same vase, larger --- */
+
+static const char* s_name = "Settings";
+static Type s_look_ty;   /* the presenting thread's */
+
+/* An arrow head, its point at x, dir its way, 2 x half high. */
+static void chevron(const Canvas* c, int x, int y, int half, int thick, int dir)
+{
+    for (int j = -half; j <= half; j++)
+        fill(c, dir < 0 ? x + abs(j) : x - abs(j) - thick, y + j, dir < 0 ? x + abs(j) + thick : x - abs(j), y + j + 1,
+             PN_ASH, 1.0f);
+}
+
+/* s cut to fit w, with an ellipsis, into out. */
+static const char* fit(const Canvas* c, int font, const char* s, int w, char* out, size_t n)
+{
+    snprintf(out, n, "%s", s);
+    for (size_t len = strlen(out); len && text_width(c, font, out) > w; ) {
+        while (len && ((unsigned char)out[--len] & 0xC0) == 0x80) { }
+        snprintf(out + len, n - len, "%s", "...");
+    }
+    return out;
+}
+
+static int look_menu(const PS3MenuView* m, unsigned win_h, uint32_t* rgba, int stride, int maxw, int maxh, int* pw, int* ph)
+{
+    static int first;   /* the first row shown */
+    float k = (float)win_h / 720.0f;
+    if (k > (float)maxw / 424.0f) k = (float)maxw / 424.0f;
+    if (k < 0.6f) k = 0.6f;
+    if (!text_ready(&s_look_ty, k)) return 0;
+    const int line = px1(1.0f, k), in = px1(3.0f, k), row_h = px(18.0f, k), w = px(424.0f, k);
+    const int y_list = px(56.0f, k), foot = px(43.0f, k);
+    int room = (int)((float)win_h * 0.92f);
+    if (room > maxh) room = maxh;
+    int vis = (room - y_list - foot) / row_h;
+    if (vis < 3 || w > maxw) return 0;
+    if (vis > m->nrows) vis = m->nrows;
+    first = ps3_menu_first_row(m->nrows, m->cursor, vis, first);
+    const int y_end = y_list + vis * row_h, h = y_end + foot;
+    const Canvas c = { rgba, stride, w, h, &s_look_ty };
+    const int more = m->nrows > vis, x0 = px(10.0f, k), x1 = w - x0 - (more ? px(8.0f, k) : 0);
+    const int tx0 = x0 + px(8.0f, k), tx1 = x1 - px(4.0f, k);
+    char s[96], t[96];
+
+    vase(&c, 0.92f, k);
+    key_pattern(&c, in + 2 * line, w - in - 2 * line, in + 2 * line, line, 0.75f);
+    text(&c, F_HEAD, x0, px(33.0f, k), s_name, PN_ASH);
+    fill(&c, x0, px(48.0f, k), w - x0, px(48.0f, k) + line, PN_CLAY, 0.5f);
+    for (int i = 0; i < vis; i++) {
+        const PS3MenuRow* r = &m->row[first + i];
+        const int y = y_list + i * row_h, base = y + px(13.0f, k), mid = y + px(8.5f, k);
+        if (r->heading) {
+            const int n = text(&c, F_BOLD, x0, base, r->label, PN_CLAY);
+            fill(&c, x0 + n + px(8.0f, k), mid, x1, mid + line, PN_CLAY, 0.5f);
+            continue;
+        }
+        const int on = first + i == m->cursor;
+        if (on) stroke(&c, x0 - px(4.0f, k), mid - px(8.0f, k), x1 - x0 + px(6.0f, k), px(16.0f, k), k, 7);
+        const int font = on ? F_BOLD : F_ROW, side = on ? px(10.0f, k) : 0;
+        const int left = tx0 + text(&c, font, tx0, base, fit(&c, font, r->label, (tx1 - tx0) * 6 / 10, s, sizeof s),
+                                    on ? PN_ASH : PN_ASH2) + px(12.0f, k);
+        const char* v = !strcmp(r->value, "on") ? "On" : !strcmp(r->value, "off") ? "Off" : r->value;
+        snprintf(t, sizeof t, "%s%s", v, r->live ? "" : "  (next start)");
+        fit(&c, font, t, tx1 - side - left - side, s, sizeof s);
+        const int vx = tx1 - side - text_width(&c, font, s);
+        text(&c, font, vx, base, s, on || r->live ? PN_ASH : PN_ASH2);
+        if (on) {
+            chevron(&c, vx - px(8.0f, k), mid, px(4.0f, k), px1(1.3f, k), -1);
+            chevron(&c, tx1, mid, px(4.0f, k), px1(1.3f, k), 1);
+        }
+    }
+    if (more) {   /* where in the list these rows are */
+        const int bx = w - x0 - px1(2.0f, k), len = y_end - y_list;
+        fill(&c, bx, y_list, bx + px1(2.0f, k), y_end, PN_CLAY, 0.25f);
+        fill(&c, bx, y_list + len * first / m->nrows, bx + px1(2.0f, k), y_list + len * (first + vis) / m->nrows, PN_CLAY, 1.0f);
+    }
+    fill(&c, x0, y_end + px(5.0f, k), w - x0, y_end + px(5.0f, k) + line, PN_CLAY, 0.8f);
+    text(&c, F_SMALL, x0, y_end + px(19.0f, k), m->note, PN_ASH2);
+    text(&c, F_SMALL, x0, y_end + px(33.0f, k), m->hint, PN_CLAY);
+    *pw = w;
+    *ph = h;
+    return 1;
+}
+
+/* The question's picture, straight alpha, at x, y, as large as w x h. */
+static void picture(const Canvas* c, const PS3SysDialog* d, int x, int y, int w, int h)
+{
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) {
+            const unsigned char* p = d->icon + ((size_t)(j * d->ih / h) * (size_t)d->iw + (size_t)(i * d->iw / w)) * 4;
+            dot(c, x + i, y + j, (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2], (float)p[3] / 255.0f);
+        }
+}
+
+static int look_question(const PS3SysDialog* d, unsigned win_h, uint32_t* rgba, int stride, int maxw, int maxh, int* pw, int* ph)
+{
+    float k = (float)win_h / 720.0f;
+    if (k > (float)maxw / 424.0f) k = (float)maxw / 424.0f;
+    if (k < 0.6f) k = 0.6f;
+    if (!text_ready(&s_look_ty, k)) return 0;
+    const int line = px1(1.0f, k), in = px1(3.0f, k), w = px(424.0f, k), x0 = px(18.0f, k), row_h = px(19.0f, k);
+    const int iw = d->iw > 0 && d->ih > 0 ? px(160.0f, k) : 0, ih = iw ? iw * d->ih / d->iw : 0;
+    const int y_icon = px(58.0f, k), y_text = y_icon + (iw ? ih + px(10.0f, k) : 0);
+    const int y_btn = y_text + d->nlines * row_h + px(14.0f, k), h = y_btn + px(50.0f, k);
+    if (w > maxw || h > maxh) return 0;
+    const Canvas c = { rgba, stride, w, h, &s_look_ty };
+    char s[200];
+    vase(&c, 0.92f, k);
+    key_pattern(&c, in + 2 * line, w - in - 2 * line, in + 2 * line, line, 0.75f);
+    text(&c, F_HEAD, x0, px(35.0f, k), fit(&c, F_HEAD, d->title, w - 2 * x0, s, sizeof s), PN_ASH);
+    fill(&c, x0, px(48.0f, k), w - x0, px(48.0f, k) + line, PN_CLAY, 0.5f);
+    if (iw) picture(&c, d, (w - iw) / 2, y_icon, iw, ih);
+    for (int i = 0; i < d->nlines && i < PS3_SYSDLG_LINES; i++) {
+        const int last = i == d->nlines - 1, font = last ? F_BOLD : F_ROW;
+        text(&c, font, x0, y_text + i * row_h + px(13.0f, k), fit(&c, font, d->line[i], w - 2 * x0, s, sizeof s),
+             last ? PN_ASH : PN_ASH2);
+    }
+    const int bw = px(120.0f, k), bh = px(22.0f, k), gap = px(16.0f, k);
+    for (int i = 0; i < 2; i++) {
+        const int x = (w - 2 * bw - gap) / 2 + i * (bw + gap), on = d->focus == i, font = on ? F_BOLD : F_ROW;
+        if (on) stroke(&c, x, y_btn, bw, bh, k, 9 + i);
+        fill(&c, x, y_btn + bh, x + bw, y_btn + bh + line, PN_CLAY, on ? 1.0f : 0.5f);
+        text(&c, font, x + (bw - text_width(&c, font, d->choice[i])) / 2, y_btn + px(16.0f, k), d->choice[i],
+             on ? PN_ASH : PN_ASH2);
+    }
+    text(&c, F_SMALL, x0, h - px(9.0f, k), d->enter_circle ? "Enter or Circle: choose     Esc or Cross: back"
+                                                         : "Enter or Cross: choose     Esc or Circle: back", PN_CLAY);
+    *pw = w;
+    *ph = h;
+    return 1;
+}
+
+const RsxLook* rsx_panel_look(const char* name, const wchar_t* head)
+{
+    static const RsxLook look = { look_question, look_menu };
+    if (name && *name) s_name = name;
+    if (head && *head) s_head = head;
+    return &look;
 }
 #endif

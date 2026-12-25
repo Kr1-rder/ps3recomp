@@ -4,7 +4,8 @@
  * and changed as ps3_settings reads and changes it, the list's order and headings, the hotkey and the keys while it is
  * open (every key taken, the closing key's auto-repeat too), live settings applied at once and next-start ones only
  * written, the file written when it closes with its other lines kept, and the pad: nothing reaches the title while it
- * is open, nor after it closes until what was held is let go. */
+ * is open, nor after it closes until what was held is let go. Then a port's own headings, a row that does something once,
+ * and up and down held. */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -295,10 +296,81 @@ static void test_menu(void)
     remove(s_path);
 }
 
+static int s_left;
+static void apply_leave(const char* v) { if (!strcmp(v, "leave")) s_left++; }
+static const char* get_leave(void) { return "stay"; }
+
+/* The port's own headings, a row that does something once, and up and down held on a controller. */
+static void test_groups(void)
+{
+    static const char* const k_leave[] = { "stay", "sure", "leave" };
+    static const char* const picture[] = { "graphics.cas", "display.mode", "display.none", NULL };
+    static const char* const game[] = { "menu.leave", NULL };
+    static const PS3MenuGroup groups[] = { { "Picture", picture }, { "This game", game } };
+    s_n = s_loaded = s_cursor = 0;
+    s_path[0] = 0;
+    CHECK(ps3_menu_add("graphics", "render_scale", "Internal resolution", k_rs, k_rs_n, 3, "1", NULL, NULL) == 0);
+    CHECK(ps3_menu_add("display", "mode", "Window", k_mode, k_mode_n, 2, "windowed", apply_mode, get_mode) == 1);
+    CHECK(ps3_menu_add("graphics", "cas", "CAS sharpening", k_sharp, NULL, 5, "off", NULL, NULL) == 2);
+    CHECK(ps3_menu_add("menu", "leave", "Leave", k_leave, NULL, 3, "stay", apply_leave, get_leave) == 3);
+    ps3_menu_action(3);
+    ps3_menu_groups(groups, 2);
+    PS3MenuView v;
+    CHECK(ps3_menu_key(0x70, 0) == 1 && ps3_menu_view(&v));
+    CHECK(v.nrows == 7);
+    CHECK(v.row[0].heading && !strcmp(v.row[0].label, "Picture"));
+    CHECK(!strcmp(v.row[1].label, "CAS sharpening") && !v.row[1].live);
+    CHECK(!strcmp(v.row[2].label, "Window") && v.row[2].live);
+    CHECK(v.row[3].heading && !strcmp(v.row[3].label, "This game") && !strcmp(v.row[4].label, "Leave"));
+    CHECK(v.row[5].heading && !strcmp(v.row[5].label, "Other") && !strcmp(v.row[6].label, "Internal resolution"));
+
+    /* down held: one step, then on by itself after a while, and it stops when let go */
+    CHECK(v.cursor == 1);
+    pad(0);
+    pad(BTN_DOWN);
+    pad(BTN_DOWN);
+    CHECK(ps3_menu_view(&v) && v.cursor == 2);
+    s_rep_at = now_ms();
+    pad(BTN_DOWN);
+    pad(BTN_DOWN);
+    CHECK(ps3_menu_view(&v) && v.cursor == 4);
+    pad(0);
+    s_rep_at = 0;
+    pad(0);
+    CHECK(ps3_menu_view(&v) && v.cursor == 4);
+
+    /* the action: a held key does not go through it, moving away takes it back, and Enter moves it on */
+    CHECK(ps3_menu_key(0x27, 0) == 1 && ps3_menu_key(0x27, 1) == 1 && ps3_menu_key(0x27, 1) == 1 && !s_left);
+    CHECK(ps3_menu_view(&v) && !strcmp(v.row[4].value, "sure"));
+    CHECK(ps3_menu_key(0x26, 0) == 1 && ps3_menu_key(0x28, 0) == 1);
+    CHECK(ps3_menu_view(&v) && v.cursor == 4 && !strcmp(v.row[4].value, "stay"));
+    CHECK(ps3_menu_key(0x0D, 0) == 1 && ps3_menu_key(0x0D, 1) == 1 && !s_left && ps3_menu_state());
+    pad(BTN_CROSS);
+    CHECK(s_left == 1 && !s_it[3].dirty);
+    pad(0);
+    pad(BTN_CIRCLE);
+    CHECK(!ps3_menu_state());
+
+    /* the stick held goes on too, and a menu opened with it held waits for it to be let go */
+    pad(0);
+    CHECK(ps3_menu_key(0x70, 0) == 1 && ps3_menu_view(&v) && v.cursor == 4);
+    ps3_menu_pad(0, 128, 0);
+    s_rep_at = 0;
+    ps3_menu_pad(0, 128, 0);
+    CHECK(ps3_menu_view(&v) && v.cursor == 4);
+    ps3_menu_pad(0, 128, 128);
+    ps3_menu_pad(0, 128, 0);
+    s_rep_at = 0;
+    ps3_menu_pad(0, 128, 0);
+    CHECK(ps3_menu_view(&v) && v.cursor == 1);
+    ps3_menu_close();
+}
+
 int main(void)
 {
     test_pure();
     test_menu();
+    test_groups();
     if (failures) {
         fprintf(stderr, "test_sys_menu: %u failure(s)\n", failures);
         return 1;

@@ -3730,6 +3730,9 @@ static void d3d12_quit_asked(void)
 
 #define WM_MENU_MODE (WM_APP + 0x4D)   /* the settings menu's window mode: wParam 1 borderless, 0 windowed */
 
+static void (*s_on_esc)(void);
+void rsx_d3d12_backend_on_esc(void (*fn)(void)) { s_on_esc = fn; }
+
 static int s_ovp_vk;           /* the key that folds the frame rate panel, 0 none (menu_register) */
 static void ovp_fold(void);
 
@@ -3789,6 +3792,8 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InterlockedExchange(&s_tex_drop, 1);
                 ov_toast("Textures uploaded again");
             }
+        } else if (wp == VK_ESCAPE && s_on_esc) {
+            if (!(lp & (1 << 30))) s_on_esc();
         } else if (wp == VK_ESCAPE && d3d12_esc_quits()) {
             s_d3d.window_closed = 1;
             if (s_rt_mode <= 0) DestroyWindow(hwnd);   /* as WM_CLOSE */
