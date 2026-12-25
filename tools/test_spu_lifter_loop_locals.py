@@ -30,7 +30,7 @@ RUNTIME = TOOLS.parent / 'runtime' / 'spu'
 sys.path.insert(0, str(TOOLS))
 
 from spu_disasm import disassemble_spu  # noqa: E402
-from spu_lifter import SPULifter, merge_chunk_groups  # noqa: E402
+from spu_lifter import SPULifter, compute_pc_jumps, merge_chunk_groups  # noqa: E402
 
 
 def ri16(op9, i16, rt):
@@ -154,6 +154,7 @@ def lift(program=PROGRAM, merge=False, locals_=True, prefix="", skip=(), max_reg
     insns = disassemble_spu(b''.join(struct.pack('>I', w) for w in program), 0)
     lifter = SPULifter(prefix=prefix)
     lifter.func_starts = {s for s, _ in BOUNDS}
+    lifter.pc_jump = compute_pc_jumps(insns)
     lifter.loop_locals = locals_
     lifter.loop_locals_skip = set(skip)
     lifter.loop_locals_max = max_regs
@@ -198,6 +199,19 @@ class LoopLocalsShape(unittest.TestCase):
         lifter = lift(EXIT_PROGRAM)
         self.assertEqual(lifter.loop_locals_n, 0)
         self.assertIsNone(LOCAL.search('\n'.join(body(lifter, LOOP))))
+
+    def test_a_loop_entered_by_a_jump_to_a_constant_is_left_alone(self):
+        # brsl $20, .+4; ai $20, $20, 8; bid $20 right before the loop: its goto lands on the
+        # head's label, past the line that loads the locals.
+        insns = disassemble_spu(b''.join(struct.pack('>I', w) for w in [
+            ri16(0x066, 1, 20), ri10(0x1C, 8, 20, 20), rr(0x1A8, 0x20, 20, 0)] + PROGRAM[LOOP // 4:]), 0)
+        lifter = SPULifter()
+        lifter.func_starts = {0}
+        lifter.pc_jump = compute_pc_jumps(insns)
+        lifter.loop_locals = True
+        lifter.lift_function(insns, 0, 4 * len(insns))
+        self.assertIn('goto loc_0000000C;', '\n'.join(body(lifter, 0)[:6]))
+        self.assertEqual(lifter.loop_locals_n, 0)
 
     def test_off_without_the_option(self):
         lifter = lift(locals_=False)

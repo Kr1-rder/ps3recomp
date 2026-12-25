@@ -775,9 +775,10 @@ class ELFFile:
 
         # exports
         if mi.exports_start and mi.exports_end and mi.exports_end > mi.exports_start:
+            # The end is one past the table: a table that closes its segment ends at no address of it.
             off = vaddr_to_offset(self.program_headers, mi.exports_start)
-            end_off = vaddr_to_offset(self.program_headers, mi.exports_end)
-            if off is not None and end_off is not None:
+            if off is not None:
+                end_off = off + (mi.exports_end - mi.exports_start)
                 while off < end_off and off + PRXExportEntry.SIZE_MIN <= len(self.raw_data):
                     entry = PRXExportEntry.parse(self.raw_data, off, self.elf_header.big_endian)
                     if entry.size == 0:
@@ -804,8 +805,8 @@ class ELFFile:
         # imports
         if mi.imports_start and mi.imports_end and mi.imports_end > mi.imports_start:
             off = vaddr_to_offset(self.program_headers, mi.imports_start)
-            end_off = vaddr_to_offset(self.program_headers, mi.imports_end)
-            if off is not None and end_off is not None:
+            if off is not None:
+                end_off = off + (mi.imports_end - mi.imports_start)
                 while off < end_off and off + PRXImportEntry.SIZE_MIN <= len(self.raw_data):
                     entry = PRXImportEntry.parse(self.raw_data, off, self.elf_header.big_endian)
                     if entry.size == 0:

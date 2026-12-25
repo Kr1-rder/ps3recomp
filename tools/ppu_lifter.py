@@ -1015,6 +1015,21 @@ def _crval_to_c(val: str, mask: int, decl_a: str, a_expr: str, b_expr: str) -> s
     return " || ".join(conds)
 
 
+_CRW_FIELD_RE = re.compile(r"ctx->cr = \(ctx->cr & ~\(0xFu << \d+\)\)")
+_CRR_BITS_RE = re.compile(r"\(ctx->cr >> (\d+)\)")
+
+
+def _reads_cr_field(line: str, shift: int) -> bool:
+    """Whether a lifted line reads the CR field at bit `shift`: a test of any of
+    its four bits, or any form that is not a plain write of a whole field or a
+    test of a bit of another field (mfcr, the CR logic ops, mtcrf's merge)."""
+    rest = _CRW_FIELD_RE.sub("", line)
+    for m in _CRR_BITS_RE.finditer(rest):
+        if int(m.group(1)) // 4 == shift // 4:
+            return True
+    return "ctx->cr" in _CRR_BITS_RE.sub("", rest)
+
+
 def _fuse_cr(body_lines: list[str]) -> list[str]:
     out = []
     i = 0
@@ -1057,7 +1072,7 @@ def _fuse_cr(body_lines: list[str]) -> list[str]:
         safe = True
         for j in range(i + 2, tgt_idx + 1):
             lj = body_lines[j]
-            if re.search(r"ctx->cr", lj) and re.search(r"& ~\(0xFu", lj) is None and f">> {shift}" in lj:
+            if _reads_cr_field(lj, int(shift)):
                 safe = False
                 break
             if "func_" in lj or "ps3_indirect_call" in lj or "g_trampoline_fn" in lj or "lv2_syscall" in lj:
@@ -1080,7 +1095,7 @@ def _fuse_cr(body_lines: list[str]) -> list[str]:
                     killed = False
                     continue
                 writes = f"& ~(0xFu << {shift})" in lj
-                reads = "ctx->cr" in lj and f">> {shift})" in lj
+                reads = _reads_cr_field(lj, int(shift))
                 if reads and not killed:
                     safe = False
                     break
@@ -1387,11 +1402,11 @@ class PPULifter:
         # in the function, so the "restore" was rewritten to a register snapshot
         # taken at entry -> r30 got a garbage word0 -> exponent wrong -> k=INT_MAX
         # -> __pow5mult spun forever (vkcube's blank window / any printf("%f")).
-        _write_counts = Counter()
+        _write_counts = Counter()       # by offset, a number: the text has two spellings
         for _l in func.body_lines:
             _wm = _CS_ANY_STORE_RE.search(_l)
             if _wm:
-                _write_counts[_wm.group(1)] += 1
+                _write_counts[int(_wm.group(1), 0)] += 1
         # A genuine callee-save SAVE stores the CALLER's register value, so it
         # must happen before the body ever redefines that register. A single
         # `std rN, X(r1)` AFTER rN was redefined is a SPILL of a live value --
@@ -1430,7 +1445,7 @@ class PPULifter:
             _sm = re.search(r'vm_write\d+\(ctx->gpr\[(\d+)\] \+ (-?(?:0x)?[0-9a-fA-F]+)', _l)
             if _sm and int(_sm.group(1)) in _fp:
                 try:
-                    _write_counts[hex(_fp[int(_sm.group(1))] + int(_sm.group(2), 0))] += 1
+                    _write_counts[_fp[int(_sm.group(1))] + int(_sm.group(2), 0)] += 1
                 except ValueError:
                     pass
             _am2 = re.match(r'\s*ctx->gpr\[(\d+)\] = ctx->gpr\[1\] \+ \(int64_t\)\((-?(?:0x)?[0-9a-fA-F]+)\);', _l)
@@ -1441,7 +1456,7 @@ class PPULifter:
                     _fp.pop(int(_am2.group(1)), None)
                 continue
             _cp = (re.match(r'\s*ctx->gpr\[(\d+)\] = ppc_rldicl\(ctx->gpr\[(\d+)\], 0, 32\);', _l)
-                   or re.match(r'\s*ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] \| ctx->gpr\[\];', _l))
+                   or re.match(r'\s*ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] \| ctx->gpr\[\2\];', _l))
             if _cp:
                 _d, _s2 = int(_cp.group(1)), int(_cp.group(2))
                 if _s2 in _fp: _fp[_d] = _fp[_s2]
@@ -1453,7 +1468,7 @@ class PPULifter:
         _saved_slots = set()
         for _i, _l in enumerate(func.body_lines):
             _m = _CS_SAVE_RE.search(_l)
-            if (_m and _write_counts[_m.group(1)] == 1
+            if (_m and _write_counts[int(_m.group(1), 0)] == 1
                     and _i <= _first_def.get(int(_m.group(2)), 1 << 30)):
                 _saved_slots.add((_m.group(1), _m.group(2)))
         # Frame offsets whose address is computed into a register (addi rN,r1,off):
@@ -1501,7 +1516,7 @@ class PPULifter:
                 if (_off, _m.group(1)) in _saved_slots:
                     _reg_snap.add(_reg)
                     func.body_lines[_i] = f"    ctx->gpr[{_reg}] = _cs_{_reg};"
-                elif (not _has_stdu and _write_counts[_off] == 0 and not _off_escapes(_off)
+                elif (not _has_stdu and _write_counts[int(_off, 0)] == 0 and not _off_escapes(_off)
                         and _reg not in _reg_snap
                         and _is_epilogue_restore(func.body_lines, _i, _reg, _off)
                         and _mem_snap.setdefault(_reg, _off) == _off):
@@ -2058,7 +2073,7 @@ class PPULifter:
                     body = " ".join(
                         f"vm_write32(_ea + {4*(r-first)}, (uint32_t)ctx->gpr[{r}]);"
                         for r in range(first, 32))
-                return (f"{{ uint64_t _ea = ctx->gpr[{base}] + {disp}; {body} }}")
+                return (f"{{ uint64_t _ea = {_mem_base(base)} + {disp}; {body} }}")
             return f"/* {mn} unhandled operands: {insn.operands} */;"
 
         # ------- Stores -------
@@ -2108,7 +2123,7 @@ class PPULifter:
             rd_i = _reg_idx(ops[0])
             disp, base = _disp_base(ops[1])
             if disp is not None:
-                return f"ctx->gpr[{rd_i}] = (int64_t)(int32_t)vm_read32(ctx->gpr[{base}] + {disp});"
+                return f"ctx->gpr[{rd_i}] = (int64_t)(int32_t)vm_read32({_mem_base(base)} + {disp});"
 
         # ------- Indexed Stores -------
         idx_store_map = {
@@ -2348,6 +2363,17 @@ class PPULifter:
                     self.branch_targets.add(tgt)
                     return (f"if ({cond}) {{ g_trampoline_fn = "
                             f"(void(*)(void*)){self.prefix}func_{tgt:08X}; return; }}")
+                if mn.rstrip("+-a").endswith("l") and not self._outside_code(tgt):
+                    # b<cond>l: the direct twin of b<cond>ctrl, a call that comes
+                    # back here. LR is written whether or not it is taken.
+                    cond = self._branch_condition(mn, ops, insn.raw)
+                    lr = f"ctx->lr = 0x{insn.addr + 4:08X}; "
+                    if tgt == insn.addr + 4:
+                        return lr + f"(void)({cond}); /* {mn} to the next instruction: reads the PC */"
+                    func.calls.append(tgt)
+                    self.call_targets.add(tgt)
+                    return (lr + f"if ({cond}) {{ {self.prefix}func_{tgt:08X}(ctx); "
+                            "DRAIN_TRAMPOLINE(ctx); }")
                 if func.start_addr <= tgt < func.end_addr:
                     cond = self._branch_condition(mn, ops, insn.raw)
                     return f"if ({cond}) goto loc_{tgt:08X};"
@@ -2523,10 +2549,10 @@ class PPULifter:
             disp, base = _disp_base(ops[1])
             if disp is not None:
                 if mn in ("lfs", "lfsu"):
-                    line = (f"{{ uint32_t tmp = vm_read32(ctx->gpr[{base}] + {disp}); "
+                    line = (f"{{ uint32_t tmp = vm_read32({_mem_base(base)} + {disp}); "
                             f"float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[{frd}] = ftmp; }}")
                 else:
-                    line = (f"{{ uint64_t tmp = vm_read64(ctx->gpr[{base}] + {disp}); "
+                    line = (f"{{ uint64_t tmp = vm_read64({_mem_base(base)} + {disp}); "
                             f"memcpy(&ctx->fpr[{frd}], &tmp, 8); }}")
                 if mn.endswith("u"):
                     line += f" ctx->gpr[{base}] += {disp};"
@@ -2543,10 +2569,10 @@ class PPULifter:
                 # idioms and any stored double). [ps3recomp fork JonathanDC64 eb5451b3]
                 if mn in ("stfs", "stfsu"):
                     line = (f"{{ float ftmp = (float)ctx->fpr[{frs}]; uint32_t tmp; "
-                            f"memcpy(&tmp, &ftmp, 4); vm_write32(ctx->gpr[{base}] + {disp}, tmp); }}")
+                            f"memcpy(&tmp, &ftmp, 4); vm_write32({_mem_base(base)} + {disp}, tmp); }}")
                 else:
                     line = (f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); "
-                            f"vm_write64(ctx->gpr[{base}] + {disp}, tmp); }}")
+                            f"vm_write64({_mem_base(base)} + {disp}, tmp); }}")
                 if mn.endswith("u"):
                     line += f" ctx->gpr[{base}] += {disp};"
                 return line

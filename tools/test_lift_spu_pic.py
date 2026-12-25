@@ -74,6 +74,12 @@ def check(ok, what):
         failures.append(what)
 
 
+# A constant that decodes as an lqr reaching back into the code is still a constant.
+sys.path.insert(0, str(ROOT / "tools"))
+import lift_spu_pic  # noqa: E402
+check(lift_spu_pic.pool_start(PIECE[:-4] + struct.pack(">I", lqr(len(PIECE) - 4, 0x10, 3))) == CODE_END,
+      "a constant that looks like an lqr does not move the pool")
+
 # The folder has a letter outside ASCII and the tool runs as the Kit runs it, under -X utf8, with PYTHONUTF8=0 so a
 # child started without -X utf8 is in the locale's code page: the lifter printed the folder in it, and the tool's
 # UTF-8 read of that stopped the build (issue #41).

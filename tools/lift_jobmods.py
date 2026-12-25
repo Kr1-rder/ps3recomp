@@ -191,10 +191,28 @@ _ABSOLUTE_CONT = {0x062}                            # brasl
 _INDIRECT_END  = {0x1A8, 0x1AA}                     # bi, iret: no fallthrough
 
 
+def constant_jump(raw, pc, base=BASE):
+    """The target of the `bi $rX` at `pc` when it ends `brsl $rX, .+4; ai $rX, $rX, K;
+    bi[d|e] $rX`, else None: a branch to a constant, the SDK's way to turn interrupts off
+    or on and go on at the next instruction (spu_lifter.compute_pc_jumps)."""
+    off = pc - base
+    if off < 0x38:
+        return None
+    link, add, br = struct.unpack_from(">III", raw, off - 8)
+    reg = (br >> 7) & 0x7F
+    if (br >> 21 != 0x1A8 or reg == 0
+            or link != (0x066 << 23) | (1 << 7) | reg
+            or add >> 24 != 0x1C or (add >> 7) & 0x7F != reg or add & 0x7F != reg):
+        return None
+    k = (add >> 14) & 0x3FF
+    return (pc - 4 + (k - 0x400 if k & 0x200 else k)) & 0x3FFFF
+
+
 def reachable(raw, entries, hi, base=BASE):
     """LS addresses of the instructions reachable from `entries` by direct
-    branches and fallthrough, within [base + 0x30, hi). Indirect targets are
-    unknown, so code reached only through them is not followed."""
+    branches, branches to a constant (constant_jump) and fallthrough, within
+    [base + 0x30, hi). Other indirect targets are unknown, so code reached only
+    through them is not followed."""
     lo = base + 0x30
     seen, work = set(), [e for e in entries if lo <= e < hi]
     while work:
@@ -209,6 +227,10 @@ def reachable(raw, entries, hi, base=BASE):
                 work.append((pc + (rel << 2)) & 0x3FFFF)
             elif op9 in _ABSOLUTE_JUMP or op9 in _ABSOLUTE_CONT:
                 work.append((i16 << 2) & 0x3FFFF)
+            elif op11 == 0x1A8:
+                target = constant_jump(raw, pc, base)
+                if target is not None:
+                    work.append(target)
             if op9 in _RELATIVE_JUMP or op9 in _ABSOLUTE_JUMP or op11 in _INDIRECT_END:
                 break
             pc += 4
@@ -549,6 +571,10 @@ def lift_engine_elf(args, register_c):
     emit_register_verified(manifest, code, register_c, args.symbol_prefix)
     tot_unsup = sum(m["unsupported"] for m in manifest)
     print(f"\nLifted {len(manifest)} module(s), {tot_unsup} total unsupported instruction(s)")
+    failed = [t[0] for t in todo if t[0] not in code]
+    if failed:   # not a stop: the game runs, these modules slower. Said last, where it is seen.
+        print(f"WARNING: {len(failed)} module(s) did not lift and will be interpreted: " + ", ".join(failed),
+              file=sys.stderr)
     print(f"Manifest: {os.path.join(args.out, 'jobmods_manifest.json')}")
     insn_patches_check()
 
