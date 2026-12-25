@@ -622,15 +622,13 @@ s32 cellSyncLFQueuePush(CellSyncLFQueue* queue, const void* data)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
     int spins = 0;
-    while (atomic_load(&queue->count) >= queue->depth) {
-        if (++spins > 1000) { SYNC_YIELD(); spins = 0; }
-    }
-
-    queue_spinlock_acquire(&queue->lock);
-
-    if (atomic_load(&queue->count) >= queue->depth) {
-        queue_spinlock_release(&queue->lock);
-        return cellSyncLFQueuePush(queue, data);
+    for (;;) {
+        while (atomic_load(&queue->count) >= queue->depth) {
+            if (++spins > 1000) { SYNC_YIELD(); spins = 0; }
+        }
+        queue_spinlock_acquire(&queue->lock);
+        if (atomic_load(&queue->count) < queue->depth) break;
+        queue_spinlock_release(&queue->lock);    /* another push took the room */
     }
 
     u32 tail = atomic_load(&queue->tail);
@@ -680,15 +678,13 @@ s32 cellSyncLFQueuePop(CellSyncLFQueue* queue, void* data)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
     int spins = 0;
-    while (atomic_load(&queue->count) == 0) {
-        if (++spins > 1000) { SYNC_YIELD(); spins = 0; }
-    }
-
-    queue_spinlock_acquire(&queue->lock);
-
-    if (atomic_load(&queue->count) == 0) {
-        queue_spinlock_release(&queue->lock);
-        return cellSyncLFQueuePop(queue, data);
+    for (;;) {
+        while (atomic_load(&queue->count) == 0) {
+            if (++spins > 1000) { SYNC_YIELD(); spins = 0; }
+        }
+        queue_spinlock_acquire(&queue->lock);
+        if (atomic_load(&queue->count) != 0) break;
+        queue_spinlock_release(&queue->lock);    /* another pop took the element */
     }
 
     u32 head = atomic_load(&queue->head);

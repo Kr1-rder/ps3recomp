@@ -6,6 +6,7 @@
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include "../ps3_log.h"
 #include "sys_timer.h"   /* lv2_usec_deadline: sub-ms timed waits */
+#include <stddef.h>      /* offsetof */
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdlib.h>      /* getenv (else the pointer return is truncated to int) */
@@ -215,6 +216,24 @@ static void sem_report_bad_id(ppu_context* ctx, uint32_t sem_id, const char* op)
     fflush(stderr);
 }
 
+static void sem_lock(sys_semaphore_info* s)
+{
+#ifdef _WIN32
+    EnterCriticalSection(&s->value_lock);
+#else
+    pthread_mutex_lock(&s->mtx);
+#endif
+}
+
+static void sem_unlock(sys_semaphore_info* s)
+{
+#ifdef _WIN32
+    LeaveCriticalSection(&s->value_lock);
+#else
+    pthread_mutex_unlock(&s->mtx);
+#endif
+}
+
 int64_t sys_semaphore_create(ppu_context* ctx)
 {
     uint32_t id_out_addr  = LV2_ARG_PTR(ctx, 0);
@@ -236,9 +255,26 @@ int64_t sys_semaphore_create(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EAGAIN;
     }
 
+    /* The lock and the wake channel are made once per slot and live on: a wait or a post that looked the semaphore up
+     * just before its destroy may still use them. A wake left in the channel only makes a waiter look at value again. */
     sys_semaphore_info* s = &g_sys_semaphores[slot];
-    memset(s, 0, sizeof(*s));
-    s->active    = 1;
+    if (!s->sync_ready) {
+#ifdef _WIN32
+        /* The kernel semaphore is a wake channel, not a second count. */
+        s->sem_handle = CreateSemaphoreA(NULL, 0, 0x7FFFFFFF, NULL);
+        if (s->sem_handle == NULL) {
+            sem_table_unlock();
+            return (int64_t)(int32_t)CELL_EAGAIN;
+        }
+        InitializeCriticalSection(&s->value_lock);
+#else
+        pthread_mutex_init(&s->mtx, NULL);
+        pthread_cond_init(&s->cv, NULL);
+#endif
+        s->sync_ready = 1;
+    }
+    sem_lock(s);
+    memset(s, 0, offsetof(sys_semaphore_info, sync_ready));
     s->value     = initial;
     s->max_value = max_val;
 
@@ -254,20 +290,8 @@ int64_t sys_semaphore_create(ppu_context* ctx)
         /* name at offset 8 */
         memcpy(s->name, attr_raw + 8, 8);
     }
-
-#ifdef _WIN32
-    /* The kernel semaphore is a wake channel, not a second count. */
-    s->sem_handle = CreateSemaphoreA(NULL, 0, 0x7FFFFFFF, NULL);
-    InitializeCriticalSection(&s->value_lock);
-    if (s->sem_handle == NULL) {
-        s->active = 0;
-        sem_table_unlock();
-        return (int64_t)(int32_t)CELL_EAGAIN;
-    }
-#else
-    pthread_mutex_init(&s->mtx, NULL);
-    pthread_cond_init(&s->cv, NULL);
-#endif
+    s->active = 1;
+    sem_unlock(s);
 
     uint32_t sem_id = (uint32_t)(slot + 1);
     if (id_out_addr != 0) {
@@ -306,17 +330,13 @@ int64_t sys_semaphore_destroy(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
-#ifdef _WIN32
-    CloseHandle(s->sem_handle);
-    DeleteCriticalSection(&s->value_lock);
-#else
-    pthread_cond_destroy(&s->cv);
-    pthread_mutex_destroy(&s->mtx);
-#endif
-
-    s->active = 0;
+    /* lv2 refuses while a thread waits on it. */
+    sem_lock(s);
+    const int busy = s->waiters > 0;
+    if (!busy) s->active = 0;
+    sem_unlock(s);
     sem_table_unlock();
-    return CELL_OK;
+    return busy ? (int64_t)(int32_t)CELL_EBUSY : CELL_OK;
 }
 
 /* ---------------------------------------------------------------------------
@@ -399,6 +419,10 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
     for (;;) {
         /* Take a token if available (the ONLY count, under the lock). */
         EnterCriticalSection(&s->value_lock);
+        if (!s->active) {       /* destroyed between two slices of a timed wait */
+            LeaveCriticalSection(&s->value_lock);
+            return (int64_t)(int32_t)CELL_ESRCH;
+        }
         if (s->value > 0) {
             s->value--;
             LeaveCriticalSection(&s->value_lock);
@@ -559,7 +583,7 @@ int64_t sys_semaphore_post(ppu_context* ctx)
 
 #ifdef _WIN32
     EnterCriticalSection(&s->value_lock);
-    if (s->value + count > s->max_value) {
+    if (count > s->max_value - s->value) {
         if (getenv("PS3_SEMTRACE")) { static int _n=0; if(PS3_LOG_FIRST(_n, 6))
             fprintf(stderr, "[SEMTRACE] post OVERFLOW id=%u value=%d+%d > max=%d\n",
                     sem_id, s->value, count, s->max_value); }
@@ -578,7 +602,7 @@ int64_t sys_semaphore_post(ppu_context* ctx)
         ReleaseSemaphore(s->sem_handle, wake, NULL);
 #else
     pthread_mutex_lock(&s->mtx);
-    if (s->value + count > s->max_value) {
+    if (count > s->max_value - s->value) {
         pthread_mutex_unlock(&s->mtx);
         return (int64_t)(int32_t)CELL_EBUSY;
     }

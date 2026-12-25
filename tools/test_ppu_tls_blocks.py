@@ -6,7 +6,9 @@ runtime/ppu/ppu_loader.cpp) into a small host program and asks it for 100
 thread blocks with a 0x240-byte TLS image, the size of a small title's. Checks
 that every request is granted (0 means the thread silently shares the main
 thread's TLS), that no block overlaps another block or the main block's image,
-and that the .tdata image was copied into each block.
+and that the .tdata image was copied into each block. Then starts 2,000 threads
+one after the other, more than the window has blocks: a thread that ended gives
+its block back, and the next one finds the image in it, not the old contents.
 """
 import os
 import re
@@ -26,7 +28,8 @@ i, depth = m.end(), 1
 while depth:
     depth += {'{': 1, '}': -1}.get(src[i], 0)
     i += 1
-func = src[m.start():i]
+start = src.index('static std::atomic<uint64_t> s_tls_used')     # the block list and its owner come with it
+func = src[start:i]
 tls_img = re.search(r'^#define PPU_TLS_IMG\s+(\S+)', src, re.M).group(1)
 # #296 spells it VM_PPU_TLS_BASE from runtime/memory/vm.h; resolve that to the number.
 if not tls_img[0].isdigit():
@@ -34,10 +37,12 @@ if not tls_img[0].isdigit():
     tls_img = re.search(r'^#define ' + tls_img + r'\s+(\S+)', vm_h, re.M).group(1)
 
 HARNESS = r'''
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #define PPU_TLS_IMG %s
 static uint8_t* vm_base;
 static uint32_t ppu_vm_size = 0x20000000u;
@@ -61,7 +66,17 @@ int main()
         if (memcmp(vm_base + blk[i], vm_base + g_tls_vaddr, g_tls_filesz)) bad_copies++;
     }
     printf("granted %%d/%%d, overlaps %%d, bad copies %%d\n", granted, (int)N, overlaps, bad_copies);
-    return granted == N && !overlaps && !bad_copies ? 0 : 1;
+    int shared = 0, stale = 0;
+    for (int i = 0; i < 2000; i++)
+        std::thread([&] {
+            uint32_t tp = ppu_tls_new_block();
+            if (!tp) { shared++; return; }
+            uint8_t* b = vm_base + tp - 0x7000u;
+            if (memcmp(b, vm_base + g_tls_vaddr, g_tls_filesz) || b[g_tls_filesz] || b[g_tls_memsz - 1]) stale++;
+            memset(b, 0xEE, g_tls_memsz);
+        }).join();
+    printf("2000 threads in turn: %%d without a block, %%d with old contents\n", shared, stale);
+    return granted == N && !overlaps && !bad_copies && !shared && !stale ? 0 : 1;
 }
 '''
 
@@ -69,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='ppu-tls-') as tmp:
     c = Path(tmp) / 'tls.cpp'
     exe = Path(tmp) / 'tls'
     c.write_text(HARNESS % (tls_img, func))
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', str(c), '-o', str(exe)], check=True)
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-pthread', str(c), '-o', str(exe)], check=True)
     r = subprocess.run([str(exe)], timeout=10)
     print('PASS' if r.returncode == 0 else 'FAIL')
     raise SystemExit(r.returncode)

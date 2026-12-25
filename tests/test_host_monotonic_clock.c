@@ -56,7 +56,7 @@ int main(void)
     for (int i = 0; i < 1000; i++) {
         const uint64_t a = host_monotonic_ns();
         const uint64_t tb = ppu_timebase_now();
-        const uint64_t us = timer_now_us();
+        const uint64_t us = lv2_system_time_us();
         const uint64_t b = host_monotonic_ns();
         assert(tb >= to_tb(a) && tb <= to_tb(b));
         assert(us >= a / 1000ull && us <= b / 1000ull);

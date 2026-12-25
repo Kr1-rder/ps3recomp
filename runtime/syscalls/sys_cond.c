@@ -6,6 +6,7 @@
  * guest mutex, and a later waiter cannot steal an earlier waiter's wakeup.
  */
 #include "sys_cond.h"
+#include "sys_timer.h"   /* lv2_usec_deadline */
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include "../memory/vm.h"
 #include <string.h>
@@ -124,9 +125,10 @@ int64_t sys_cond_wait(ppu_context* ctx)
     ppu_thread_note_block(ctx->thread_id);   /* PS3_PRIO_START */
     uint64_t timeout = LV2_ARG_U64(ctx, 1);
     /* Preserve upstream's opt-in wait diagnostics across the waiter rewrite. */
-    const char* peek = getenv("PS3_COND_PEEK");
-    if (peek) {
-        uint32_t ea = (uint32_t)strtoul(peek, NULL, 16);
+    static int64_t s_peek = -1;     /* read once: this runs on every wait */
+    if (s_peek < 0) { const char* e = getenv("PS3_COND_PEEK"); s_peek = e ? (uint32_t)strtoul(e, NULL, 16) : 0; }
+    {
+        const uint32_t ea = (uint32_t)s_peek;
         if (ea) {
             const uint8_t* p = vm_to_host(ea);
             uint32_t value = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -136,8 +138,8 @@ int64_t sys_cond_wait(ppu_context* ctx)
         }
     }
 #ifdef _WIN32
-    const char* spurious = getenv("PS3_COND_SPURIOUS_MS");
-    long probe_ms = spurious ? atol(spurious) : 0;
+    static long probe_ms = -1;
+    if (probe_ms < 0) { const char* e = getenv("PS3_COND_SPURIOUS_MS"); probe_ms = e && atol(e) > 0 ? atol(e) : 0; }
     if (probe_ms > 0 && !timeout) timeout = (uint64_t)probe_ms * 1000;
 #endif
     if (timeout > ((1ull << 48) - 1)) timeout = (1ull << 48) - 1;
@@ -159,15 +161,13 @@ int64_t sys_cond_wait(ppu_context* ctx)
 
     int32_t result = CELL_OK;
 #ifdef _WIN32
-    ULONGLONG start = GetTickCount64();
-    uint64_t duration = (timeout + 999) / 1000;
+    /* QueryPerformanceCounter, not GetTickCount64: that moves in 15.6 ms steps, so a short timeout ran long. */
+    const int64_t deadline = timeout ? lv2_usec_deadline(timeout) : 0;
     while (!waiter.signalled) {
         DWORD ms = INFINITE;
         if (timeout) {
-            uint64_t elapsed = GetTickCount64() - start;
-            if (elapsed >= duration) { result = (int32_t)CELL_ETIMEDOUT; break; }
-            uint64_t remaining = duration - elapsed;
-            ms = remaining >= INFINITE ? INFINITE - 1 : (DWORD)remaining;
+            if (lv2_deadline_passed(deadline)) { result = (int32_t)CELL_ETIMEDOUT; break; }
+            ms = lv2_deadline_ms(deadline) + 1;     /* rounded up: never back before the deadline */
         }
         BOOL ok = SleepConditionVariableCS(&c->cv, &c->signal_lock, ms);
         if (!ok && GetLastError() != ERROR_TIMEOUT && !waiter.signalled) {

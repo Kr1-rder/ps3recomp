@@ -41,6 +41,7 @@ int64_t lv2_usec_deadline(uint64_t usec)
     LARGE_INTEGER now;
     ensure_qpc_init();
     QueryPerformanceCounter(&now);
+    if (usec > 1000000000000ULL) usec = 1000000000000ULL;   /* 11 days: "for ever", and no overflow below */
     return now.QuadPart +
         (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
 }
@@ -50,6 +51,16 @@ int lv2_deadline_passed(int64_t deadline)
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return now.QuadPart >= deadline;
+}
+
+DWORD lv2_deadline_ms(int64_t deadline)
+{
+    LARGE_INTEGER now;
+    ensure_qpc_init();
+    QueryPerformanceCounter(&now);
+    if (now.QuadPart >= deadline) return 0;
+    const uint64_t ms = (uint64_t)(deadline - now.QuadPart) / ((uint64_t)s_qpc_freq.QuadPart / 1000u);
+    return ms > 0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)ms;
 }
 #endif
 
@@ -431,18 +442,37 @@ int64_t sys_time_get_timebase_frequency(ppu_context* ctx)
 /* Forward declaration */
 static void timer_send_event(sys_timer_info* t);
 
-/* Microseconds on a monotonic host clock: the timer's expiration times. */
-static uint64_t timer_now_us(void)
+uint64_t lv2_system_time_us(void)
 {
 #ifdef _WIN32
-    static LARGE_INTEGER f;
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    static int64_t s_base;      /* the first call's counter value */
+    ensure_qpc_init();
     LARGE_INTEGER n; QueryPerformanceCounter(&n);
-    return (uint64_t)(n.QuadPart / f.QuadPart) * 1000000ull +
-           (uint64_t)(n.QuadPart % f.QuadPart) * 1000000ull / (uint64_t)f.QuadPart;
+    int64_t base = __atomic_load_n(&s_base, __ATOMIC_ACQUIRE);
+    if (!base && __atomic_compare_exchange_n(&s_base, &base, n.QuadPart, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        base = n.QuadPart;
+    const uint64_t d = n.QuadPart > base ? (uint64_t)(n.QuadPart - base) : 0, f = (uint64_t)s_qpc_freq.QuadPart;
+    return (d / f) * 1000000ull + (d % f) * 1000000ull / f;
 #else
     return host_monotonic_ns() / 1000ull;
 #endif
+}
+
+/* The timer thread waits for next_expire, a time on that clock that moves by exactly one period per expiration. It
+ * used to wait one period again after each event, on Windows in whole ms: a 5,333 us timer ran at 5 ms plus the wake
+ * delay of every tick. A thread more than a period late (a long stall) starts again from now, without a burst. */
+static uint64_t timer_us_left(const sys_timer_info* t)
+{
+    const uint64_t now = lv2_system_time_us();
+    return t->next_expire > now ? t->next_expire - now : 0;
+}
+
+static void timer_expired(sys_timer_info* t)
+{
+    const uint64_t now = lv2_system_time_us();
+    if (t->period_usec && now > t->next_expire + t->period_usec) t->next_expire = now;
+    timer_send_event(t);
+    t->next_expire += t->period_usec;
 }
 
 #ifdef _WIN32
@@ -450,21 +480,32 @@ static DWORD WINAPI timer_thread_proc(LPVOID param)
 {
     sys_timer_info* t = (sys_timer_info*)param;
     ps3_thread_name("lv2 timer");
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    /* Windows 10 1803 and later; a plain timer before that. */
+    HANDLE wt = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!wt) wt = CreateWaitableTimerW(NULL, FALSE, NULL);
 
     while (t->running) {
-        DWORD ms = (DWORD)(t->period_usec / 1000);
-        if (ms == 0) ms = 1;
-
-        DWORD result = WaitForSingleObject(t->stop_event, ms);
-        if (result == WAIT_OBJECT_0) {
-            break; /* stop signaled */
-        }
-
-        if (t->running) {
-            timer_send_event(t);
-        }
+        const uint64_t us = timer_us_left(t);
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(us < 1000000000000ULL ? us * 10 : 10000000000000ULL);   /* 100 ns units */
+        const HANDLE hs[2] = { t->stop_event, wt };
+        DWORD result;
+        if (us == 0)
+            result = WaitForSingleObject(t->stop_event, 0);
+        else if (wt && SetWaitableTimer(wt, &due, 0, NULL, NULL, FALSE))
+            result = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+        else
+            result = WaitForSingleObject(t->stop_event, (DWORD)(us / 1000) + 1);
+        if (result == WAIT_OBJECT_0) break;     /* stop signaled */
+        if (timer_us_left(t) > 0) continue;     /* a little early: the rest of it */
+        timer_expired(t);
+        if (!t->period_usec) t->running = 0;    /* one shot */
     }
 
+    if (wt) CloseHandle(wt);
     return 0;
 }
 #else
@@ -474,29 +515,55 @@ static void* timer_thread_proc(void* param)
 
     pthread_mutex_lock(&t->mtx);
     while (!t->stop_flag) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec  += (time_t)(t->period_usec / 1000000);
-        ts.tv_nsec += (long)((t->period_usec % 1000000) * 1000);
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
+        const uint64_t us = timer_us_left(t);
+        if (us > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec  += (time_t)(us / 1000000);
+            ts.tv_nsec += (long)((us % 1000000) * 1000);
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec++;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&t->cv, &t->mtx, &ts);
+            continue;       /* look at the stop flag and the time again */
         }
-
-        int rc = pthread_cond_timedwait(&t->cv, &t->mtx, &ts);
-        if (t->stop_flag) break;
-
-        if (rc == ETIMEDOUT) {
-            pthread_mutex_unlock(&t->mtx);
-            timer_send_event(t);
-            pthread_mutex_lock(&t->mtx);
-        }
+        pthread_mutex_unlock(&t->mtx);
+        timer_expired(t);
+        pthread_mutex_lock(&t->mtx);
+        if (!t->period_usec) { t->running = 0; break; }     /* one shot */
     }
     pthread_mutex_unlock(&t->mtx);
 
     return NULL;
 }
 #endif
+
+/* Stop the timer and reap its thread, also one that ended by itself after its single shot. */
+static void timer_halt(sys_timer_info* t)
+{
+    t->running = 0;
+#ifdef _WIN32
+    if (t->stop_event) SetEvent(t->stop_event);
+    if (t->thread_handle) {
+        WaitForSingleObject(t->thread_handle, 3000);
+        CloseHandle(t->thread_handle);
+        t->thread_handle = NULL;
+    }
+    if (t->stop_event) {
+        CloseHandle(t->stop_event);
+        t->stop_event = NULL;
+    }
+#else
+    if (!t->has_thread) return;
+    pthread_mutex_lock(&t->mtx);
+    t->stop_flag = 1;
+    pthread_cond_signal(&t->cv);
+    pthread_mutex_unlock(&t->mtx);
+    pthread_join(t->thread, NULL);
+    t->has_thread = 0;
+#endif
+}
 
 static void timer_send_event(sys_timer_info* t)
 {
@@ -517,8 +584,7 @@ static void timer_send_event(sys_timer_info* t)
      * brb_StartSession timed out and every later BRB request hung. */
     evt.data1  = t->data1;
     evt.data2  = t->data2;
-    evt.data3  = t->next_expire;
-    t->next_expire += t->period_usec;
+    evt.data3  = t->next_expire;    /* timer_expired moves it on */
 
     /* Push event (ignore if queue full) */
 #ifdef _WIN32
@@ -554,23 +620,24 @@ int64_t sys_timer_create(ppu_context* ctx)
 {
     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);
 
+    /* Claim the slot with a compare-and-swap: two threads can create at once. */
     int slot = -1;
-    for (int i = 0; i < SYS_TIMER_MAX; i++) {
-        if (!g_sys_timers[i].active) { slot = i; break; }
+    for (int i = 0; i < SYS_TIMER_MAX && slot < 0; i++) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_sys_timers[i].active, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            slot = i;
     }
     if (slot < 0)
         return (int64_t)(int32_t)CELL_EAGAIN;
 
     sys_timer_info* t = &g_sys_timers[slot];
-    memset(t, 0, sizeof(*t));
-    t->active  = 1;
+    memset((char*)t + sizeof t->active, 0, sizeof(*t) - sizeof t->active);   /* `active` is the first member */
     t->running = 0;
     t->event_queue_id = 0;
 
 #ifdef _WIN32
     t->stop_event    = NULL;
     t->thread_handle = NULL;
-    t->timer_handle  = NULL;
 #else
     pthread_mutex_init(&t->mtx, NULL);
     pthread_cond_init(&t->cv, NULL);
@@ -601,26 +668,11 @@ int64_t sys_timer_destroy(ppu_context* ctx)
     if (!t->active)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    /* Stop if running */
-    if (t->running) {
-        t->running = 0;
-#ifdef _WIN32
-        if (t->stop_event) SetEvent(t->stop_event);
-        if (t->thread_handle) {
-            WaitForSingleObject(t->thread_handle, 3000);
-            CloseHandle(t->thread_handle);
-        }
-        if (t->stop_event) CloseHandle(t->stop_event);
-#else
-        pthread_mutex_lock(&t->mtx);
-        t->stop_flag = 1;
-        pthread_cond_signal(&t->cv);
-        pthread_mutex_unlock(&t->mtx);
-        pthread_join(t->thread, NULL);
-        pthread_mutex_destroy(&t->mtx);
-        pthread_cond_destroy(&t->cv);
+    timer_halt(t);
+#ifndef _WIN32
+    pthread_mutex_destroy(&t->mtx);
+    pthread_cond_destroy(&t->cv);
 #endif
-    }
 
     t->active = 0;
     return CELL_OK;
@@ -684,13 +736,13 @@ int64_t sys_timer_disconnect_event_queue(ppu_context* ctx)
  * sys_timer_start
  *
  * r3 = timer_id
- * r4 = base_time (absolute start time, 0 = now)
- * r5 = period_usec
+ * r4 = base_time (system time of the first expiration, 0 = one period from now)
+ * r5 = period_usec (0 = expire once, at base_time)
  * -----------------------------------------------------------------------*/
 int64_t sys_timer_start(ppu_context* ctx)
 {
     uint32_t timer_id    = LV2_ARG_U32(ctx, 0);
-    /* uint64_t base_time = LV2_ARG_U64(ctx, 1); -- ignored for now */
+    uint64_t base_time   = LV2_ARG_U64(ctx, 1);
     uint64_t period      = LV2_ARG_U64(ctx, 2);
 
     if (timer_id == 0 || timer_id > SYS_TIMER_MAX)
@@ -703,20 +755,33 @@ int64_t sys_timer_start(ppu_context* ctx)
     if (t->running)
         return (int64_t)(int32_t)CELL_EBUSY;
 
-    if (period == 0)
+    if (period == 0 && base_time == 0)
         return (int64_t)(int32_t)CELL_EINVAL;
 
+    const uint64_t now = lv2_system_time_us();
+    if (period == 0 && base_time < now)     /* a single shot whose time has passed never comes */
+        return (int64_t)(int32_t)CELL_ETIMEDOUT;
+    uint64_t first = base_time ? base_time : now + period;
+    if (first < now) first += (now - first + period - 1) / period * period;     /* the next one on the base's grid */
+
+    timer_halt(t);          /* a single shot that has run leaves its ended thread behind */
     t->period_usec = period;
+    t->next_expire = first;
     t->running     = 1;
-    t->next_expire = timer_now_us() + period;
 
 #ifdef _WIN32
     t->stop_event    = CreateEventA(NULL, TRUE, FALSE, NULL);
     t->thread_handle = CreateThread(NULL, 0, timer_thread_proc, t, 0, NULL);
+    const int started = t->thread_handle != NULL;
 #else
     t->stop_flag = 0;
-    pthread_create(&t->thread, NULL, timer_thread_proc, t);
+    t->has_thread = pthread_create(&t->thread, NULL, timer_thread_proc, t) == 0;
+    const int started = t->has_thread;
 #endif
+    if (!started) {
+        timer_halt(t);
+        return (int64_t)(int32_t)CELL_EAGAIN;
+    }
 
     return CELL_OK;
 }
@@ -737,30 +802,7 @@ int64_t sys_timer_stop(ppu_context* ctx)
     if (!t->active)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    if (!t->running)
-        return CELL_OK;
-
-    t->running = 0;
-
-#ifdef _WIN32
-    if (t->stop_event) SetEvent(t->stop_event);
-    if (t->thread_handle) {
-        WaitForSingleObject(t->thread_handle, 3000);
-        CloseHandle(t->thread_handle);
-        t->thread_handle = NULL;
-    }
-    if (t->stop_event) {
-        CloseHandle(t->stop_event);
-        t->stop_event = NULL;
-    }
-#else
-    pthread_mutex_lock(&t->mtx);
-    t->stop_flag = 1;
-    pthread_cond_signal(&t->cv);
-    pthread_mutex_unlock(&t->mtx);
-    pthread_join(t->thread, NULL);
-#endif
-
+    timer_halt(t);
     return CELL_OK;
 }
 

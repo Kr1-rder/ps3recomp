@@ -32,6 +32,10 @@ extern "C" {
  * to the PS3 timebase. Called from every lifted mftb site (ppu_lifter.py). */
 uint64_t ppu_timebase_now(void);
 
+/* sys_time_get_system_time: microseconds on one monotonic clock. lv2 timers take their base time and report their
+ * expiration times on it. */
+uint64_t lv2_system_time_us(void);
+
 #ifndef _WIN32
 /* Nanoseconds on the host monotonic clock that every guest clock derives from
  * (the timebase above, sys_time_get_system_time, timer expirations), so they
@@ -50,6 +54,7 @@ uint64_t host_monotonic_ns(void);
  * (same approach sys_timer_usleep already uses). */
 int64_t lv2_usec_deadline(uint64_t usec);      /* QPC value 'usec' from now */
 int     lv2_deadline_passed(int64_t deadline); /* 1 once QPC >= deadline */
+DWORD   lv2_deadline_ms(int64_t deadline);     /* whole ms left, never INFINITE: for a wait that is resumed */
 #endif
 
 #define SYS_TIMER_MAX  64
@@ -65,7 +70,6 @@ typedef struct sys_timer_info {
     uint64_t next_expire;      /* next expiration, us on the timer clock */
 
 #ifdef _WIN32
-    HANDLE   timer_handle;
     HANDLE   stop_event;
     HANDLE   thread_handle;
 #else
@@ -73,6 +77,7 @@ typedef struct sys_timer_info {
     pthread_mutex_t mtx;
     pthread_cond_t  cv;
     int             stop_flag;
+    int             has_thread;     /* `thread` is still to be joined */
 #endif
 
 } sys_timer_info;

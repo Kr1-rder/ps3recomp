@@ -552,10 +552,14 @@ s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
 
 #ifdef _WIN32
     if (!TryEnterCriticalSection(&s_lwmutex[slot].cs)) {
-        fprintf(stderr, "[LWMTX] tid %lu BLOCKING on lwmutex slot %u (guest 0x%08X)\n",
-                GetCurrentThreadId(), slot, YZ_GUEST_ADDR(lwmutex));
+        /* The first few only: stderr is unbuffered, and a contended lock comes here many times a frame. */
+        static int n_blocked = 0;
+        const int tell = PS3_LOG_FIRST(n_blocked, 40);
+        if (tell)
+            fprintf(stderr, "[LWMTX] tid %lu BLOCKING on lwmutex slot %u (guest 0x%08X)\n",
+                    GetCurrentThreadId(), slot, YZ_GUEST_ADDR(lwmutex));
         EnterCriticalSection(&s_lwmutex[slot].cs);
-        fprintf(stderr, "[LWMTX] tid %lu acquired slot %u\n", GetCurrentThreadId(), slot);
+        if (tell) fprintf(stderr, "[LWMTX] tid %lu acquired slot %u\n", GetCurrentThreadId(), slot);
     }
 #else
     pthread_mutex_lock(&s_lwmutex[slot].mtx);
@@ -732,7 +736,9 @@ s32 sys_lwcond_signal_all(sys_lwcond_t_hle* lwcond)
 s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
 {
     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
-    fprintf(stderr, "[WAIT] lwcond_wait(timeout=%llu)\n", (unsigned long long)timeout);
+    { static int n_waits = 0;
+      if (PS3_LOG_FIRST(n_waits, 40))
+          fprintf(stderr, "[WAIT] lwcond_wait(timeout=%llu)\n", (unsigned long long)timeout); }
     if (!lwcond) return CELL_EFAULT;
 
     u32 cslot = lwcond->lwcond_queue - 1;

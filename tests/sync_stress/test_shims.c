@@ -10,6 +10,7 @@
 
 extern uint8_t* vm_base;
 
+#ifndef REAL_SYS_TIMER     /* sys_timer.c is linked and has these */
 int64_t lv2_usec_deadline(uint64_t usec)
 {
     LARGE_INTEGER now;
@@ -25,6 +26,16 @@ int lv2_deadline_passed(int64_t deadline)
     QueryPerformanceCounter(&now);
     return now.QuadPart >= deadline;
 }
+
+DWORD lv2_deadline_ms(int64_t deadline)
+{
+    LARGE_INTEGER now;
+    LARGE_INTEGER freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    return now.QuadPart >= deadline ? 0 : (DWORD)((deadline - now.QuadPart) / (freq.QuadPart / 1000));
+}
+#endif
 
 void ydkj_release_pending_threads(void) {}
 void ppu_thread_note_block(uint64_t tid) { (void)tid; }   /* sys_ppu_thread.c: PS3_PRIO_START */
@@ -57,3 +68,6 @@ int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
  * never read back. */
 uint32_t g_spu_pending_evt[3];
 int      g_spu_pending_evt_valid;
+
+/* sys_semaphore.c, Windows: the GCM drain a blocked waiter helps with. None here. */
+void* ppu_gcm_wait_pump(void (**pump)(void)) { *pump = 0; return 0; }
