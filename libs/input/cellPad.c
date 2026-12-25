@@ -626,19 +626,75 @@ static void pad_kb_beside(PadHostState* hs, const PadHostState* kb)
 #define PAD_EMPTY_RECHECK_MS 1000
 
 /* input.deadzone: the share of a stick's travel read as centred, 0 to 0.9;
- * XInput's recommended 7849 of 32767 (0.24) by default. Read once. */
-static short pad_deadzone(void)
+ * XInput's recommended 7849 of 32767 (0.24) by default. input.deadzone_left
+ * and input.deadzone_right, where they are set, are one stick's own. Read once. */
+static short pad_deadzone(int right)
 {
-    static int dz = -1;
-    if (dz < 0) {
+    static int dz[2] = { -1, -1 };
+    if (dz[right] < 0) {
         double f = ps3_settings_num("input", "deadzone", NULL, PAD_STICK_DEADZONE / 32767.0);
+        f = ps3_settings_num("input", right ? "deadzone_right" : "deadzone_left", NULL, f);
         if (f < 0.0) f = 0.0;
         if (f > 0.9) f = 0.9;
-        dz = (int)(f * 32767.0 + 0.5);
+        dz[right] = (int)(f * 32767.0 + 0.5);
     }
-    return (short)dz;
+    return (short)dz[right];
 }
 static unsigned long long s_pad_empty_until[PAD_MAX_HOST_PORTS];
+
+/* input.map_<button> = <button>: which of the controller's buttons presses each of the PS3's, by the names below; "none":
+ * nothing does. Unset, each presses itself. Only controllers go through it: the keyboard has its own keys. A list that
+ * names one button twice is not used. Read once. */
+#define PAD_MAP_N 16
+static const struct { const char* key; u16 bit; } k_pad_map[PAD_MAP_N] = {
+    { "cross", CELL_PAD_CTRL_CROSS }, { "circle", CELL_PAD_CTRL_CIRCLE }, { "square", CELL_PAD_CTRL_SQUARE },
+    { "triangle", CELL_PAD_CTRL_TRIANGLE }, { "l1", CELL_PAD_CTRL_L1 }, { "r1", CELL_PAD_CTRL_R1 },
+    { "l2", CELL_PAD_CTRL_L2 }, { "r2", CELL_PAD_CTRL_R2 }, { "l3", CELL_PAD_CTRL_L3 }, { "r3", CELL_PAD_CTRL_R3 },
+    { "start", CELL_PAD_CTRL_START }, { "select", CELL_PAD_CTRL_SELECT }, { "up", CELL_PAD_CTRL_UP },
+    { "down", CELL_PAD_CTRL_DOWN }, { "left", CELL_PAD_CTRL_LEFT }, { "right", CELL_PAD_CTRL_RIGHT },
+};
+enum { PAD_MAP_L2 = 6, PAD_MAP_R2 = 7 };
+
+/* on[i]: the place in k_pad_map of what presses button i, or -1. 0 if every button presses itself, or the list is no good. */
+static int pad_map_read(int* on)
+{
+    int moved = 0;
+    u32 used = 0;
+    for (int i = 0; i < PAD_MAP_N; i++) {
+        char key[24];
+        snprintf(key, sizeof key, "map_%s", k_pad_map[i].key);
+        const char* v = ps3_settings_str("input", key, NULL, k_pad_map[i].key);
+        on[i] = i;
+        if (v && ps3_settings_ieq(v, "none")) on[i] = -1;
+        else for (int k = 0; v && k < PAD_MAP_N; k++) if (ps3_settings_ieq(v, k_pad_map[k].key)) on[i] = k;
+        if (on[i] != i) moved = 1;
+        if (on[i] >= 0) {
+            if (used >> on[i] & 1) {
+                printf("[cellPad] input.map_*: \"%s\" is there twice, so no button is moved\n", k_pad_map[on[i]].key);
+                return 0;
+            }
+            used |= 1u << on[i];
+        }
+    }
+    return moved;
+}
+static void pad_map_apply(const int* on, u16* btns, u8* lt, u8* rt)
+{
+    const u16 was = *btns;
+    const u8 l = *lt, r = *rt;
+    u16 now = 0;
+    *lt = *rt = 0;
+    for (int i = 0; i < PAD_MAP_N; i++) {
+        if (on[i] < 0) continue;
+        const int down = (was & k_pad_map[on[i]].bit) != 0;
+        if (down) now |= k_pad_map[i].bit;
+        /* A trigger keeps how far it is pulled only as a trigger. */
+        const u8 pull = on[i] == PAD_MAP_L2 ? l : on[i] == PAD_MAP_R2 ? r : down ? 255 : 0;
+        if (i == PAD_MAP_L2) *lt = pull;
+        if (i == PAD_MAP_R2) *rt = pull;
+    }
+    *btns = now;
+}
 
 /* A port's state from what a controller reports, XInput's way: sticks -32768..32767 with up positive, triggers
  * 0..255. Every controller goes through here, so they all have the same dead zone, the same stick_full and the
@@ -647,6 +703,9 @@ static void pad_fill(PadHostState* hs, u16 btns, short lx, short ly, short rx, s
 {
     if (lt > PAD_TRIGGER_THRESHOLD) btns |= CELL_PAD_CTRL_L2;
     if (rt > PAD_TRIGGER_THRESHOLD) btns |= CELL_PAD_CTRL_R2;
+    static int map[PAD_MAP_N], mapped = -1;
+    if (mapped < 0) mapped = pad_map_read(map);
+    if (mapped) pad_map_apply(map, &btns, &lt, &rt);
     hs->connected = 1;
     hs->buttons = btns;
 
@@ -654,21 +713,21 @@ static void pad_fill(PadHostState* hs, u16 btns, short lx, short ly, short rx, s
      * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
      * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
      * (via sagemono, PR #42) */
-    const short dz = pad_deadzone();
+    const short dl = pad_deadzone(0), dr = pad_deadzone(1);
     const float full = pad_stick_full();
     if (full < 1.0f) {
         u8 vx, vy;
-        pad_xinput_stick(lx, ly, dz, full, &vx, &vy);
+        pad_xinput_stick(lx, ly, dl, full, &vx, &vy);
         hs->analog_lx = vx;
         hs->analog_ly = (u8)(256 - vy);
-        pad_xinput_stick(rx, ry, dz, full, &vx, &vy);
+        pad_xinput_stick(rx, ry, dr, full, &vx, &vy);
         hs->analog_rx = vx;
         hs->analog_ry = (u8)(256 - vy);
     } else {
-        hs->analog_lx = pad_xinput_stick_to_u8(lx, dz);
-        hs->analog_ly = (u8)(256 - pad_xinput_stick_to_u8(ly, dz));
-        hs->analog_rx = pad_xinput_stick_to_u8(rx, dz);
-        hs->analog_ry = (u8)(256 - pad_xinput_stick_to_u8(ry, dz));
+        hs->analog_lx = pad_xinput_stick_to_u8(lx, dl);
+        hs->analog_ly = (u8)(256 - pad_xinput_stick_to_u8(ly, dl));
+        hs->analog_rx = pad_xinput_stick_to_u8(rx, dr);
+        hs->analog_ry = (u8)(256 - pad_xinput_stick_to_u8(ry, dr));
     }
 
     /* Triggers */
@@ -686,6 +745,27 @@ static void pad_fill(PadHostState* hs, u16 btns, short lx, short ly, short rx, s
     hs->press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
     hs->press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
     hs->press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+}
+
+/* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
+static u16 pad_xinput_buttons(WORD w)
+{
+    u16 btns = 0;
+    if (w & XINPUT_GAMEPAD_BACK)       btns |= CELL_PAD_CTRL_SELECT;
+    if (w & XINPUT_GAMEPAD_LEFT_THUMB)     btns |= CELL_PAD_CTRL_L3;
+    if (w & XINPUT_GAMEPAD_RIGHT_THUMB)    btns |= CELL_PAD_CTRL_R3;
+    if (w & XINPUT_GAMEPAD_START)      btns |= CELL_PAD_CTRL_START;
+    if (w & XINPUT_GAMEPAD_DPAD_UP)    btns |= CELL_PAD_CTRL_UP;
+    if (w & XINPUT_GAMEPAD_DPAD_RIGHT)     btns |= CELL_PAD_CTRL_RIGHT;
+    if (w & XINPUT_GAMEPAD_DPAD_DOWN)      btns |= CELL_PAD_CTRL_DOWN;
+    if (w & XINPUT_GAMEPAD_DPAD_LEFT)      btns |= CELL_PAD_CTRL_LEFT;
+    if (w & XINPUT_GAMEPAD_LEFT_SHOULDER)  btns |= CELL_PAD_CTRL_L1;
+    if (w & XINPUT_GAMEPAD_RIGHT_SHOULDER) btns |= CELL_PAD_CTRL_R1;
+    if (w & XINPUT_GAMEPAD_Y)          btns |= CELL_PAD_CTRL_TRIANGLE;
+    if (w & XINPUT_GAMEPAD_B)          btns |= CELL_PAD_CTRL_CIRCLE;
+    if (w & XINPUT_GAMEPAD_A)          btns |= CELL_PAD_CTRL_CROSS;
+    if (w & XINPUT_GAMEPAD_X)          btns |= CELL_PAD_CTRL_SQUARE;
+    return btns;
 }
 
 /* Which XInput slots had a controller at the last look: its coming and going is in the log, as SDL3's is. A pad that
@@ -724,22 +804,7 @@ static void pad_poll_xinput(void)
 
         XINPUT_GAMEPAD* gp = &state.Gamepad;
 
-        /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
-        u16 btns = 0;
-        if (gp->wButtons & XINPUT_GAMEPAD_BACK)           btns |= CELL_PAD_CTRL_SELECT;
-        if (gp->wButtons & XINPUT_GAMEPAD_LEFT_THUMB)     btns |= CELL_PAD_CTRL_L3;
-        if (gp->wButtons & XINPUT_GAMEPAD_RIGHT_THUMB)    btns |= CELL_PAD_CTRL_R3;
-        if (gp->wButtons & XINPUT_GAMEPAD_START)          btns |= CELL_PAD_CTRL_START;
-        if (gp->wButtons & XINPUT_GAMEPAD_DPAD_UP)        btns |= CELL_PAD_CTRL_UP;
-        if (gp->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT)     btns |= CELL_PAD_CTRL_RIGHT;
-        if (gp->wButtons & XINPUT_GAMEPAD_DPAD_DOWN)      btns |= CELL_PAD_CTRL_DOWN;
-        if (gp->wButtons & XINPUT_GAMEPAD_DPAD_LEFT)      btns |= CELL_PAD_CTRL_LEFT;
-        if (gp->wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER)  btns |= CELL_PAD_CTRL_L1;
-        if (gp->wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) btns |= CELL_PAD_CTRL_R1;
-        if (gp->wButtons & XINPUT_GAMEPAD_Y)              btns |= CELL_PAD_CTRL_TRIANGLE;
-        if (gp->wButtons & XINPUT_GAMEPAD_B)              btns |= CELL_PAD_CTRL_CIRCLE;
-        if (gp->wButtons & XINPUT_GAMEPAD_A)              btns |= CELL_PAD_CTRL_CROSS;
-        if (gp->wButtons & XINPUT_GAMEPAD_X)              btns |= CELL_PAD_CTRL_SQUARE;
+        const u16 btns = pad_xinput_buttons(gp->wButtons);
         pad_fill(&s_host_state[i], btns, gp->sThumbLX, gp->sThumbLY, gp->sThumbRX, gp->sThumbRY,
                  gp->bLeftTrigger, gp->bRightTrigger);
         pad_first_press(i, "XInput", s_host_state[i].buttons);
@@ -929,6 +994,28 @@ static void pad_sdl_scan(const int* xi)
 static short pad_sdl_up(Sint16 v) { return v == -32768 ? 32767 : (short)-v; }
 static u8 pad_sdl_trigger(Sint16 v) { return (u8)(v <= 0 ? 0 : v >> 7); }
 
+/* By position, as the PS3's: the bottom one is Cross on every pad, B on Nintendo's. */
+static u16 pad_sdl_buttons(SDL_Gamepad* gc)
+{
+    pad_step("SDL_GetGamepadButton");
+    u16 btns = 0;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_BACK))           btns |= CELL_PAD_CTRL_SELECT;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_LEFT_STICK))     btns |= CELL_PAD_CTRL_L3;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_RIGHT_STICK))    btns |= CELL_PAD_CTRL_R3;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_START))          btns |= CELL_PAD_CTRL_START;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_UP))        btns |= CELL_PAD_CTRL_UP;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))     btns |= CELL_PAD_CTRL_RIGHT;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_DOWN))      btns |= CELL_PAD_CTRL_DOWN;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_LEFT))      btns |= CELL_PAD_CTRL_LEFT;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))  btns |= CELL_PAD_CTRL_L1;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) btns |= CELL_PAD_CTRL_R1;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_NORTH))          btns |= CELL_PAD_CTRL_TRIANGLE;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_EAST))           btns |= CELL_PAD_CTRL_CIRCLE;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_SOUTH))          btns |= CELL_PAD_CTRL_CROSS;
+    if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_WEST))           btns |= CELL_PAD_CTRL_SQUARE;
+    return btns;
+}
+
 /* The controllers SDL3 reads, into their ports; xi[p]: XInput has port p this poll. */
 static void pad_poll_sdl(const int* xi)
 {
@@ -957,23 +1044,7 @@ static void pad_poll_sdl(const int* xi)
         if (!gc) continue;
         /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS). */
         if (s_rumble[p].sent_ms && now - s_rumble[p].sent_ms >= PAD_RUMBLE_RENEW_MS) pad_sdl_rumble_send(p);
-        /* By position, as the PS3's: the bottom one is Cross on every pad, B on Nintendo's. */
-        u16 btns = 0;
-        pad_step("SDL_GetGamepadButton");
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_BACK))           btns |= CELL_PAD_CTRL_SELECT;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_LEFT_STICK))     btns |= CELL_PAD_CTRL_L3;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_RIGHT_STICK))    btns |= CELL_PAD_CTRL_R3;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_START))          btns |= CELL_PAD_CTRL_START;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_UP))        btns |= CELL_PAD_CTRL_UP;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))     btns |= CELL_PAD_CTRL_RIGHT;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_DOWN))      btns |= CELL_PAD_CTRL_DOWN;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_LEFT))      btns |= CELL_PAD_CTRL_LEFT;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))  btns |= CELL_PAD_CTRL_L1;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) btns |= CELL_PAD_CTRL_R1;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_NORTH))          btns |= CELL_PAD_CTRL_TRIANGLE;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_EAST))           btns |= CELL_PAD_CTRL_CIRCLE;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_SOUTH))          btns |= CELL_PAD_CTRL_CROSS;
-        if (p_SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_WEST))           btns |= CELL_PAD_CTRL_SQUARE;
+        const u16 btns = pad_sdl_buttons(gc);
         pad_fill(&s_host_state[p], btns,
                  p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFTX), pad_sdl_up(p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFTY)),
                  p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHTX), pad_sdl_up(p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHTY)),
@@ -1057,6 +1128,195 @@ int ps3_pad_host_describe(const char* api_name, char* out, size_t n)
 #endif
     pad_unlock();
     return count;
+}
+
+/* The first controller as it is now, for the launcher's window, before the game runs: its own reading, with no dead zone
+ * and no input.map_*. It touches no port and none of the settings the game reads once. api: as ps3_pad_host_describe's.
+ * An empty XInput slot is slow to ask, so without a controller it looks every PAD_LOOK_MS. 0: there is none. */
+#define PAD_LOOK_MS 1500
+static int s_look_slot = -1;                 /* the XInput slot it reads, or -1 */
+#if PAD_SDL3
+static SDL_Gamepad* s_look_pad;              /* or the controller it has open in SDL3 */
+static SDL_JoystickID s_look_id;             /* and which that is */
+#endif
+static void pad_look_drop(void)
+{
+#if PAD_SDL3
+    if (s_look_pad) {
+        p_SDL_RumbleGamepad(s_look_pad, 0, 0, 0);
+        p_SDL_CloseGamepad(s_look_pad);
+    }
+    s_look_pad = NULL;
+#endif
+    if (s_look_slot >= 0 && p_xi_set_state) {
+        XINPUT_VIBRATION off = { 0, 0 };
+        p_xi_set_state((DWORD)s_look_slot, &off);
+    }
+    s_look_slot = -1;
+}
+int ps3_pad_host_read(const char* api_name, PS3PadHost* out)
+{
+    static unsigned long long looked;
+    static int had_api = -1;
+    XINPUT_STATE st;
+    int got = 0;
+    memset(out, 0, sizeof *out);
+    pad_lock();
+    pad_step("loading XInput");
+    pad_xinput_load();
+#if PAD_SDL3
+    const int api = !api_name ? pad_api_read() : ps3_settings_ieq(api_name, "xinput") ? PAD_API_XINPUT
+                  : ps3_settings_ieq(api_name, "sdl3") ? PAD_API_SDL3 : PAD_API_AUTO;
+#else
+    const int api = 0;
+    (void)api_name;
+#endif
+    if (api != had_api) { pad_look_drop(); looked = 0; had_api = api; }
+    pad_step("XInputGetState");
+    if (s_look_slot >= 0 && p_xi_get_state((DWORD)s_look_slot, &st) != ERROR_SUCCESS) s_look_slot = -1;
+    else if (s_look_slot >= 0) got = 1;
+#if PAD_SDL3
+    if (s_look_pad) {
+        pad_step("SDL_UpdateGamepads");
+        p_SDL_UpdateGamepads();
+        if (!p_SDL_GamepadConnected(s_look_pad)) pad_look_drop();
+        else got = 2;
+    }
+#endif
+    const unsigned long long now = pad_now_ms();
+    if (!got && (!looked || now - looked >= PAD_LOOK_MS)) {
+        looked = now;
+#if PAD_SDL3
+        const int xinput = api != PAD_API_SDL3;
+#else
+        const int xinput = 1;
+#endif
+        for (int i = 0; i < PAD_MAX_HOST_PORTS && xinput && p_xi_get_state && !got; i++)
+            if (p_xi_get_state((DWORD)i, &st) == ERROR_SUCCESS) { s_look_slot = i; got = 1; }
+#if PAD_SDL3
+        if (!got && api != PAD_API_XINPUT && pad_sdl_load()) {
+            int n = 0;
+            pad_step("SDL_UpdateGamepads");
+            p_SDL_UpdateGamepads();
+            pad_step("SDL_GetGamepads");
+            SDL_JoystickID* ids = p_SDL_GetGamepads(&n);
+            for (int k = 0; ids && k < n && !s_look_pad; k++)
+                if (api != PAD_API_AUTO || !pad_sdl_is_xinput(ids[k])) s_look_pad = p_SDL_OpenGamepad(s_look_id = ids[k]);
+            if (ids) p_SDL_free(ids);
+            if (s_look_pad) got = 2;
+        }
+#endif
+    }
+    if (got == 1) {
+        const XINPUT_GAMEPAD* gp = &st.Gamepad;
+        out->buttons = pad_xinput_buttons(gp->wButtons);
+        out->lx = gp->sThumbLX; out->ly = gp->sThumbLY;
+        out->rx = gp->sThumbRX; out->ry = gp->sThumbRY;
+        out->l2 = gp->bLeftTrigger; out->r2 = gp->bRightTrigger;
+    }
+#if PAD_SDL3
+    if (got == 2) {
+        SDL_Gamepad* gc = s_look_pad;
+        out->buttons = pad_sdl_buttons(gc);
+        out->lx = p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFTX);
+        out->ly = pad_sdl_up(p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFTY));
+        out->rx = p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHTX);
+        out->ry = pad_sdl_up(p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHTY));
+        out->l2 = pad_sdl_trigger(p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+        out->r2 = pad_sdl_trigger(p_SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+    }
+#endif
+    if (out->l2 > PAD_TRIGGER_THRESHOLD) out->buttons |= CELL_PAD_CTRL_L2;
+    if (out->r2 > PAD_TRIGGER_THRESHOLD) out->buttons |= CELL_PAD_CTRL_R2;
+    pad_unlock();
+    return got != 0;
+}
+
+/* The controllers ps3_pad_host_read can read, in the game's order, up to max; *reading: the place of the one it reads, or
+ * -1. An id is an XInput slot, or PAD_MAX_HOST_PORTS plus SDL3's own number. */
+int ps3_pad_host_list(const char* api_name, PS3PadHostName* out, int max, int* reading)
+{
+    int count = 0;
+    *reading = -1;
+    pad_lock();
+    pad_step("loading XInput");
+    pad_xinput_load();
+#if PAD_SDL3
+    const int api = !api_name ? pad_api_read() : ps3_settings_ieq(api_name, "xinput") ? PAD_API_XINPUT
+                  : ps3_settings_ieq(api_name, "sdl3") ? PAD_API_SDL3 : PAD_API_AUTO;
+    const int xinput = api != PAD_API_SDL3;
+#else
+    const int xinput = 1;
+    (void)api_name;
+#endif
+    pad_step("XInputGetState");
+    for (int i = 0; i < PAD_MAX_HOST_PORTS && xinput && p_xi_get_state && count < max; i++) {
+        XINPUT_STATE st;
+        if (p_xi_get_state((DWORD)i, &st) != ERROR_SUCCESS) continue;
+        if (i == s_look_slot) *reading = count;
+        out[count].id = i;
+        snprintf(out[count++].name, sizeof out->name, "XInput controller %d", i + 1);
+    }
+#if PAD_SDL3
+    if (api != PAD_API_XINPUT && pad_sdl_load()) {
+        int n = 0;
+        pad_step("SDL_UpdateGamepads");
+        p_SDL_UpdateGamepads();
+        pad_step("SDL_GetGamepads");
+        SDL_JoystickID* ids = p_SDL_GetGamepads(&n);
+        for (int k = 0; ids && k < n && count < max; k++) {
+            if (api == PAD_API_AUTO && pad_sdl_is_xinput(ids[k])) continue;
+            const char* name = p_SDL_GetGamepadNameForID(ids[k]);
+            if (s_look_pad && ids[k] == s_look_id) *reading = count;
+            out[count].id = PAD_MAX_HOST_PORTS + (int)ids[k];
+            snprintf(out[count++].name, sizeof out->name, "%s", name ? name : "Controller");
+        }
+        if (ids) p_SDL_free(ids);
+    }
+#endif
+    pad_unlock();
+    return count;
+}
+/* Reads that one from now on, by its id. When it is gone, the first again. */
+void ps3_pad_host_pick(int id)
+{
+    pad_lock();
+    pad_look_drop();
+    if (id >= 0 && id < PAD_MAX_HOST_PORTS) s_look_slot = id;
+#if PAD_SDL3
+    else if (id >= PAD_MAX_HOST_PORTS && pad_sdl_load())
+        s_look_pad = p_SDL_OpenGamepad(s_look_id = (SDL_JoystickID)(id - PAD_MAX_HOST_PORTS));
+#endif
+    pad_unlock();
+}
+
+/* The motors of the controller ps3_pad_host_read reads: low, high 0..65535; 0, 0 stops them. 0: there is none. */
+int ps3_pad_host_rumble(unsigned low, unsigned high)
+{
+    int ok = 0;
+    pad_lock();
+    if (s_look_slot >= 0 && p_xi_set_state) {
+        XINPUT_VIBRATION v;
+        v.wLeftMotorSpeed = (WORD)low;
+        v.wRightMotorSpeed = (WORD)high;
+        pad_step("XInputSetState");
+        ok = p_xi_set_state((DWORD)s_look_slot, &v) == ERROR_SUCCESS;
+    }
+#if PAD_SDL3
+    else if (s_look_pad) {
+        pad_step("SDL_RumbleGamepad");
+        ok = p_SDL_RumbleGamepad(s_look_pad, (Uint16)low, (Uint16)high, low || high ? 2000 : 0);
+    }
+#endif
+    pad_unlock();
+    return ok;
+}
+/* Done with it: the game opens the controllers for itself. */
+void ps3_pad_host_done(void)
+{
+    pad_lock();
+    pad_look_drop();
+    pad_unlock();
 }
 
 static void pad_init_backend(void)
