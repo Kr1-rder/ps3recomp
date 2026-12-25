@@ -54,6 +54,8 @@ static unsigned long long s_opened;
 static int s_drawn;              /* something draws the questions */
 static int s_asking;             /* a question is being asked: the next waits */
 static int s_hold;               /* answered, but the pad is still held: the title gets it once it is let go */
+static unsigned long long s_hold_since;
+#define HOLD_MAX_MS 1500         /* ...or by then whatever is held: a stick resting off centre is never let go */
 
 void ps3_sysdlg_drawn(void) { s_drawn = 1; }
 
@@ -62,7 +64,13 @@ void ps3_sysdlg_drawn(void) { s_drawn = 1; }
  * screen back to its main menu). */
 int ps3_sysdlg_active(void)
 {
-    return __atomic_load_n(&s_open, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_hold, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&s_open, __ATOMIC_ACQUIRE)) return 1;
+    if (!__atomic_load_n(&s_hold, __ATOMIC_ACQUIRE)) return 0;
+    lock();
+    if (s_hold && !s_open && now_ms() - s_hold_since >= HOLD_MAX_MS) __atomic_store_n(&s_hold, 0, __ATOMIC_RELEASE);
+    const int up = s_open || s_hold;
+    unlock();
+    return up;
 }
 
 unsigned ps3_sysdlg_state(void)
@@ -114,6 +122,7 @@ int ps3_sysdlg_ask(const PS3SysDialog* d, int cancel)
         lock();
         a = s_answer;
         if (a >= 0) {
+            s_hold_since = now_ms();
             __atomic_store_n(&s_hold, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&s_open, 0, __ATOMIC_RELEASE);
             s_rev++;

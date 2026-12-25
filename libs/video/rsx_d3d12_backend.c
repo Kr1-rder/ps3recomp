@@ -3555,7 +3555,8 @@ static int env_on(const char* name, int* cache)
 }
 static int s_env_noalphatest = -1, s_env_vp_nofixproj = -1, s_env_vp_fixproj = -1,
            s_env_vp_attrs = -1, s_env_vtx_dump = -1, s_env_movie_bind = -1,
-           s_env_texfmtdbg = -1;
+           s_env_texfmtdbg = -1, s_env_blenddbg = -1, s_env_cubedbg = -1,
+           s_env_movie_find = -1, s_env_tex_save = -1;
 /* The same for switches that carry a value; the cache starts at (char*)1. */
 static const char* env_str(const char* name, const char** cache)
 {
@@ -5048,6 +5049,19 @@ static int fence_reuse(void)
     if (v < 0) v = getenv("D3D12_FENCE_REUSE") ? 1 : 0;
     return v;
 }
+/* Waits up to ms for the fence to reach v, which fence_event was asked to tell; 1 when it has. The event alone does not
+ * say so: a wait that ran out leaves its own request behind, and when the GPU gets there after all, that sets the event
+ * for whoever waits next. That wait then ended at once, with its batch still running. */
+static int fence_wait(u64 v, DWORD ms)
+{
+    const ULONGLONG end = GetTickCount64() + ms;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        const DWORD r = WaitForSingleObject(s_d3d.fence_event, now < end ? (DWORD)(end - now) : 0);
+        if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= v) return 1;
+        if (r != WAIT_OBJECT_0) return 0;
+    }
+}
 static void wait_for_gpu_once(void)
 {
     u32 fi = s_d3d.frame_index;
@@ -5067,7 +5081,7 @@ static void wait_for_gpu_once(void)
          * carry on (subsequent D3D calls fail visibly but the game keeps
          * running headless). */
         for (int tries = 0; tries < 3; tries++) {
-            if (WaitForSingleObject(s_d3d.fence_event, 2000) != WAIT_TIMEOUT)
+            if (fence_wait(v, 2000))
                 return;
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
@@ -8409,7 +8423,7 @@ static void move_to_next_frame(void)
     if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[s_d3d.frame_index]) {
         s_d3d.fence->lpVtbl->SetEventOnCompletion(
             s_d3d.fence, s_d3d.fence_values[s_d3d.frame_index], s_d3d.fence_event);
-        if (WaitForSingleObject(s_d3d.fence_event, 2000) == WAIT_TIMEOUT) {
+        if (!fence_wait(s_d3d.fence_values[s_d3d.frame_index], 2000)) {
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
             s_stuck_fence = got + 1;
@@ -13553,7 +13567,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     }
     for (u32 _f = 0; _f < _nfaces; _f++) {
     off    = _off0 + _f * _face_bytes;
-    if (is_cube && getenv("CUBEDBG")) { u32 _s=0; const u8* _p = vm_base + off;
+    if (is_cube && env_on("CUBEDBG", &s_env_cubedbg)) { u32 _s=0; const u8* _p = vm_base + off;
         for (u32 _i = 0; _i < _face_bytes; _i += 97) _s = _s*131 + _p[_i];
         fprintf(stderr, "[CUBEFACE] f=%u off=0x%X bytes=%u bpp=%u swz=%d csum=%08X%c",
                 _f, off, _face_bytes, bpp, swz, _s, 10); }
@@ -13575,7 +13589,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
          * guest window for the REAL frame (a 640-wide region with content) so
          * we learn where the video decode actually wrote vs where the texture
          * points -- ends the frame-buffer-address guessing. */
-        if (getenv("MOVIE_FIND") && w == 640 && h == 360) {
+        if (env_on("MOVIE_FIND", &s_env_movie_find) && w == 640 && h == 360) {
             extern uint8_t* vm_base;
             const u8* here = vm_base + off;
             u32 hz = 0; for (u32 i=0;i<w*h;i+=137) if (here[i]) { hz=1; break; }
@@ -13654,7 +13668,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         /* TEX_SAVE=1: also dump wide B8 uploads (Bink video planes are B8 --
          * the Y plane IS the movie frame in grayscale) + a content stat, so
          * "is the decoder producing pixels" is answerable by looking at a BMP. */
-        if (getenv("TEX_SAVE") && w >= 256) {
+        if (env_on("TEX_SAVE", &s_env_tex_save) && w >= 256) {
             static int _bs = 0;
             const u8* sp = vm_base + off;
             u32 nz = 0; u8 mn = 255, mx = 0;
@@ -13693,7 +13707,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     /* TEX_SAVE=1: dump the first few converted ARGB uploads as BMPs (rgb +
      * alpha channel separately) -- ground-truth for "is the guest texture
      * wrong or is the sampling wrong" questions (wave's hue palette). */
-    if (argb && _f + 1 == _nfaces && getenv("TEX_SAVE")) { static int _ts = 0; if (_ts < 8) { _ts++;
+    if (argb && _f + 1 == _nfaces && env_on("TEX_SAVE", &s_env_tex_save)) { static int _ts = 0; if (_ts < 8) { _ts++;
         /* For a cube, write every face: the point of the dump is to check the
          * assumed 6-face layout against the game's cubemap art. */
         for (u32 _face = 0; _face < _nfaces; _face++)
@@ -14681,21 +14695,20 @@ static struct {
 } s_rf;
 
 /* A resource the open command list may still reference is released only after
- * that list has run: off_rt_get and off_ds_get replace surfaces from the
- * prepass, which recording ahead runs after earlier draws are recorded. */
+ * that list has run, at the next rf_open: off_rt_get and off_ds_get replace
+ * surfaces from the prepass, which recording ahead runs after earlier draws are
+ * recorded. It was so only while recording ahead: a batch render_frame opens
+ * itself (a short one, one with legacy records) released them at once, with
+ * the list that uses them not yet executed. */
 static IUnknown* s_rf_dead[256];
 static int s_rf_dead_n;
 static void rf_release(void* p)
 {
     IUnknown* u = (IUnknown*)p;
     if (!u) return;
-    if (s_rf.open) {
-        if (s_rf_dead_n < (int)(sizeof s_rf_dead / sizeof s_rf_dead[0])) { s_rf_dead[s_rf_dead_n++] = u; return; }
-        static int _n = 0;
-        if (PS3_LOG_FIRST(_n, 2)) fprintf(stderr, "[D3D12] deferred-release list full; leaking%c", 10);
-        return;
-    }
-    u->lpVtbl->Release(u);
+    if (s_rf_dead_n < (int)(sizeof s_rf_dead / sizeof s_rf_dead[0])) { s_rf_dead[s_rf_dead_n++] = u; return; }
+    static int _n = 0;
+    if (PS3_LOG_FIRST(_n, 2)) fprintf(stderr, "[D3D12] deferred-release list full; leaking%c", 10);
 }
 static void rf_release_dead(void)
 {
@@ -22671,14 +22684,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
           if (((++n) % 20000) == 0)
               printf("[backend] arrays callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); } }
     (void)ud;
-    /* Log the first 20 calls in detail, then every 1000th to show liveness
-     * without flooding. */
-    static u64 s_total = 0;
-    if (s_total < 20 || (s_total % 1000) == 0) {
-        printf("[D3D12] draw_arrays #%llu prim=%u first=%u count=%u\n",
-               (unsigned long long)s_total, primitive, first, count);
-    }
-    s_total++;
+    static int s_logged = 0;
+    if (s_logged < 20)
+        printf("[D3D12] draw_arrays #%d prim=%u first=%u count=%u\n", s_logged++, primitive, first, count);
 
     dbt_vtx_dbg(s_d3d.current_rsx_state, "arrays", primitive, first, count);
     surf_dbg(s_d3d.current_rsx_state);
@@ -22704,6 +22712,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
                 dr->vb_byte_offset = rec;
                 dr->vertex_count   = emitted;
+                dr->indexed = dr->raw = 0;   /* a dropped indexed draw leaves its own in the slot */
                 dr->topology       = RSX_TOPOLOGY_TRIANGLES;
                 dr->textured       = s_d3d.tex_bound;
                 dr->is_vp          = 1;
@@ -22743,7 +22752,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 dr->is_clear = 0; rec_not_copy(dr);
                 dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
                 dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
-                if (getenv("BLENDDBG")) { static u32 seen[32]; static int ns=0;
+                if (env_on("BLENDDBG", &s_env_blenddbg)) { static u32 seen[32]; static int ns=0;
                     u32 k = (dr->blend ? 0x80000000u : 0u) | dr->blend_key;
                     int f=0; for (int i=0;i<ns;i++) if (seen[i]==k) f=1;
                     if (!f && ns<32) { seen[ns++]=k;
@@ -22827,6 +22836,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
             dr->vb_byte_offset = rec;
             dr->vertex_count   = emitted;
+            dr->indexed = dr->raw = 0;   /* a dropped indexed draw leaves its own in the slot */
             dr->topology       = RSX_TOPOLOGY_TRIANGLES;
             dr->textured       = s_d3d.tex_bound;
             dr->is_vp          = 1;

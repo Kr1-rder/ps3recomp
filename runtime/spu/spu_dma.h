@@ -152,9 +152,19 @@ static inline int mfc_is_put(uint32_t cmd)
     return (cmd & 0x20) != 0 && !mfc_is_get(cmd);
 }
 
+/* SDCRT, SDCRTST, SDCRST, SDCRF: cache hints and flushes of an EA range. There is
+ * no cache to act on here and no data moves. (SDCRZ does write: handled apart.) */
+static inline int mfc_is_cache_hint(uint32_t cmd)
+{
+    const uint32_t op = cmd & 0xFFu;
+    return op == 0x80u || op == 0x81u || op == 0x8Du || op == 0x8Fu;
+}
+
 static inline int mfc_is_list(uint32_t cmd)
 {
-    return (cmd & 0x04) != 0; /* list variants have bit 2 set */
+    /* List variants have bit 2 set, but only in the PUT and GET families: SDCRST
+     * (0x8D) and SDCRF (0x8F) have it too. */
+    return (cmd & 0x04) != 0 && (cmd & 0x80) == 0;
 }
 
 static inline int mfc_is_barrier(uint32_t cmd)
@@ -1584,7 +1594,8 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     mfc->tag_completed &= ~(1u << tag);
 
     /* Handle sync/barrier commands */
-    if (cmd == MFC_BARRIER_CMD || cmd == MFC_EIEIO_CMD || cmd == MFC_SYNC_CMD) {
+    if (cmd == MFC_BARRIER_CMD || cmd == MFC_EIEIO_CMD || cmd == MFC_SYNC_CMD ||
+        mfc_is_cache_hint(cmd)) {
         /* For synchronous emulation these are no-ops; all prior DMAs
          * have already completed. */
         mfc->tag_completed |= (1u << tag);

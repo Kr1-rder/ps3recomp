@@ -62,9 +62,13 @@ def read_ea(segs, ea, size):
 
 def pool_start(raw):
     """Where the constant pool begins: the lowest quadword an lqr/stqr reads
-    inside the piece (they all read their own piece's pool), else the end."""
+    inside the piece (they all read their own piece's pool), else the end.
+    Words at or past the pool found so far are constants, not instructions: one
+    that happens to decode as an lqr must not pull the pool back into the code."""
     lo = len(raw)
     for off in range(0, len(raw) - 3, 4):
+        if off >= lo:
+            break
         w = struct.unpack_from(">I", raw, off)[0]
         if (w >> 23) in (0x067, 0x047):            # lqr, stqr (RI16)
             imm = (w >> 7) & 0xFFFF

@@ -555,9 +555,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
             return (int64_t)(int32_t)CELL_ETIMEDOUT;
         }
     } else {
-        DWORD ms = (DWORD)(timeout_us / 1000);
+        /* The time left, not the whole timeout again: a wake whose event another receiver took starts a new wait. */
+        const int64_t deadline = lv2_usec_deadline(timeout_us);
         while (q->count == 0 && q->active && !q->cancelled && q->gen == gen) {
-            if (!SleepConditionVariableCS(&q->not_empty, &q->lock, ms)) {
+            if (!SleepConditionVariableCS(&q->not_empty, &q->lock, lv2_deadline_ms(deadline))) {
                 if (GetLastError() == ERROR_TIMEOUT) {
                     LeaveCriticalSection(&q->lock);
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
@@ -1093,6 +1094,24 @@ int64_t sys_event_port_send(ppu_context* ctx)
 
 int64_t sys_event_flag_create(ppu_context* ctx);
 
+static void flag_lock(sys_event_flag_info* f)
+{
+#ifdef _WIN32
+    EnterCriticalSection(&f->lock);
+#else
+    pthread_mutex_lock(&f->lock);
+#endif
+}
+
+static void flag_unlock(sys_event_flag_info* f)
+{
+#ifdef _WIN32
+    LeaveCriticalSection(&f->lock);
+#else
+    pthread_mutex_unlock(&f->lock);
+#endif
+}
+
 /* An event flag the runtime makes for a guest object (no attribute block),
  * its id stored big-endian at the guest address id_out. */
 int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init_pattern)
@@ -1122,9 +1141,21 @@ int64_t sys_event_flag_create(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EAGAIN;
     }
 
+    /* The lock and condition are made once per slot and live on: a set or a wait that looked the flag up just before
+     * its destroy may still take the lock. */
     sys_event_flag_info* f = &g_sys_event_flags[slot];
-    memset(f, 0, sizeof(*f));
-    f->active  = 1;
+    if (!f->sync_ready) {
+#ifdef _WIN32
+        InitializeCriticalSection(&f->lock);
+        InitializeConditionVariable(&f->cv);
+#else
+        pthread_mutex_init(&f->lock, NULL);
+        pthread_cond_init(&f->cv, NULL);
+#endif
+        f->sync_ready = 1;
+    }
+    flag_lock(f);
+    memset(f, 0, offsetof(sys_event_flag_info, sync_ready));
     f->pattern = init_pattern;
 
     if (attr_addr != 0) {
@@ -1142,14 +1173,8 @@ int64_t sys_event_flag_create(ppu_context* ctx)
         f->type     = type_be;
         memcpy(f->name, attr_raw + 8, 8);
     }
-
-#ifdef _WIN32
-    InitializeCriticalSection(&f->lock);
-    InitializeConditionVariable(&f->cv);
-#else
-    pthread_mutex_init(&f->lock, NULL);
-    pthread_cond_init(&f->cv, NULL);
-#endif
+    f->active = 1;
+    flag_unlock(f);
 
     uint32_t flag_id = (uint32_t)(slot + 1);
     if (id_out_addr != 0) {
@@ -1179,16 +1204,13 @@ int64_t sys_event_flag_destroy(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
-#ifdef _WIN32
-    DeleteCriticalSection(&f->lock);
-#else
-    pthread_cond_destroy(&f->cv);
-    pthread_mutex_destroy(&f->lock);
-#endif
-
-    f->active = 0;
+    /* lv2 refuses while a thread waits on the flag. */
+    flag_lock(f);
+    const int busy = f->waiters > 0;
+    if (!busy) f->active = 0;
+    flag_unlock(f);
     evt_table_unlock();
-    return CELL_OK;
+    return busy ? (int64_t)(int32_t)CELL_EBUSY : CELL_OK;
 }
 
 /* Check if wait condition is met */
@@ -1303,6 +1325,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
 
 #ifdef _WIN32
     EnterCriticalSection(&f->lock);
+    f->waiters++;       /* sys_event_flag_destroy: EBUSY */
 
     if (timeout_us == 0) {
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
@@ -1322,6 +1345,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                     uint64_t* out = (uint64_t*)vm_to_host(result_addr);
                     *out = bswap64(f->pattern);
                 }
+                f->waiters--;
                 LeaveCriticalSection(&f->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
@@ -1330,15 +1354,17 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
             EnterCriticalSection(&f->lock);
         }
     } else {
-        DWORD ms = (DWORD)(timeout_us / 1000);
+        /* The time left, not the whole timeout again: every set of other bits wakes this wait. */
+        const int64_t deadline = lv2_usec_deadline(timeout_us);
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
-            if (!SleepConditionVariableCS(&f->cv, &f->lock, ms)) {
+            if (!SleepConditionVariableCS(&f->cv, &f->lock, lv2_deadline_ms(deadline))) {
                 if (GetLastError() == ERROR_TIMEOUT) {
                     /* Write current pattern even on timeout */
                     if (result_addr != 0) {
                         uint64_t* out = (uint64_t*)vm_to_host(result_addr);
                         *out = bswap64(f->pattern);
                     }
+                    f->waiters--;
                     LeaveCriticalSection(&f->lock);
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
                 }
@@ -1346,6 +1372,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
         }
     }
 
+    f->waiters--;
     uint64_t result = f->pattern;
 
     /* Clear matched bits if requested */
@@ -1363,6 +1390,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     LeaveCriticalSection(&f->lock);
 #else
     pthread_mutex_lock(&f->lock);
+    f->waiters++;
 
     if (timeout_us == 0) {
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
@@ -1384,12 +1412,14 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                     uint64_t* out = (uint64_t*)vm_to_host(result_addr);
                     *out = bswap64(f->pattern);
                 }
+                f->waiters--;
                 pthread_mutex_unlock(&f->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
         }
     }
 
+    f->waiters--;
     uint64_t result = f->pattern;
 
     if (mode & SYS_EVENT_FLAG_WAIT_CLEAR) {

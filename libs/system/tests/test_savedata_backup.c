@@ -72,9 +72,49 @@ int main(void)
     expect(file, "third");
     /* and the file's time: a title can check it against what its save says */
     struct stat st;
-    assert(stat(file, &st) == 0 && st.st_mtime == (time_t)1700000200);
+    /* cellSaveData.c undefines the st_mtime macro: its own structs have a member of that name */
+#ifdef __APPLE__
+    assert(stat(file, &st) == 0 && st.st_mtimespec.tv_sec == (time_t)1700000200);
+#else
+    assert(stat(file, &st) == 0 && st.st_mtim.tv_sec == (time_t)1700000200);
+#endif
     snprintf(file, sizeof file, "%s/%s/PARAM.SFO", broot, names[1]);
     expect(file, "sfo");
+
+    /* More files than fit any fixed list: all of them are in the copy, and pruning it takes all of them. */
+    build_save_path(save, sizeof save, "TEST00001");
+    ensure_dirs(save);
+    for (int i = 0; i < 100; i++) {
+        snprintf(file, sizeof file, "%s/DATA%03d.BIN", save, i);
+        put(file, "many");
+    }
+    for (int i = 0; i < 3; i++) save_backup(save, "TEST00001");
+    snprintf(broot, sizeof broot, "%s/home/00000001/savedata_backup/TEST00001", root);
+    assert(list_subdirs(broot, names, 8) == 2);
+    for (int i = 0; i < 2; i++) {
+        char dir[1200];
+        snprintf(dir, sizeof dir, "%s/%s", broot, names[i]);
+        assert(enumerate_save_files(dir, NULL, 0) == 100);
+    }
+
+    /* A copy that fails part way is dropped, and the older whole ones stay. /proc/self/mem opens and does not read,
+     * as a file on a failing disk does (Linux only). */
+#ifdef __linux__
+    snprintf(file, sizeof file, "%s/DATA050.BIN", save);
+    assert(remove(file) == 0 && symlink("/proc/self/mem", file) == 0);
+    save_backup(save, "TEST00001");
+    char after[8][64];
+    assert(list_subdirs(broot, after, 8) == 2);
+    assert(!strcmp(after[0], names[0]) && !strcmp(after[1], names[1]));
+#endif
+
+    /* PARAM.SFO that cannot be written is reported. */
+    CellSaveDataSystemFileParam sp;
+    memset(&sp, 0, sizeof sp);
+    snprintf(sp.title, sizeof sp.title, "t");
+    assert(write_param_sfo(save, &sp) == 0);
+    snprintf(file, sizeof file, "%s/no-such-dir", root);
+    assert(write_param_sfo(file, &sp) == -1);
 
     char cmd[1100];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);

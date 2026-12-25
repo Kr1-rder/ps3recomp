@@ -31,6 +31,10 @@
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <direct.h>
 #include <io.h>
 #define mkdir_p(path) _mkdir(path)
@@ -140,16 +144,33 @@ static void trophy_get_filepath(const SceNpCommunicationId* commId,
     snprintf(buf, bufsize, "%s/%s.json", s_storage_path, commId->data);
 }
 
+/* The file with every unlock, replaced in one step: written in place, a crash or a full disk part way through the
+ * write left it cut short, and the next start read that and forgot trophies. On Windows a scanner looking at either
+ * file can refuse the replace for a moment, so it is tried a few times. */
+static int trophy_replace_file(const char* from, const char* to)
+{
+#ifdef _WIN32
+    for (int i = 0; i < 5; i++) {
+        if (i) Sleep(20);
+        if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+    }
+    return -1;
+#else
+    return rename(from, to);
+#endif
+}
+
 static void trophy_save(TrophyContext* ctx)
 {
-    char filepath[1024];
+    char filepath[1024], tmp[1040];
     FILE* fp;
     int first = 1;
 
     trophy_ensure_dir();
     trophy_get_filepath(&ctx->commId, filepath, sizeof(filepath));
 
-    fp = fopen(filepath, "w");
+    snprintf(tmp, sizeof(tmp), "%s.tmp", filepath);
+    fp = fopen(tmp, "w");
     if (!fp) {
         printf("[sceNpTrophy] WARNING: Could not save trophies to %s\n",
                filepath);
@@ -166,7 +187,13 @@ static void trophy_save(TrophyContext* ctx)
         }
     }
     fprintf(fp, "\n  ]\n}\n");
-    fclose(fp);
+    int failed = ferror(fp);
+    if (fclose(fp) != 0) failed = 1;
+    if (failed || trophy_replace_file(tmp, filepath) != 0) {
+        remove(tmp);
+        printf("[sceNpTrophy] WARNING: Could not save trophies to %s (the file from before is kept)\n",
+               filepath);
+    }
 }
 
 static void trophy_load(TrophyContext* ctx)
@@ -481,6 +508,7 @@ s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
     for (s32 i = 1; i <= SCE_NP_TROPHY_MAX_HANDLES; i++) {
         if (!s_handles[i].in_use) {
             s_handles[i].in_use = 1;
+            s_handles[i].aborted = 0;
             vm_write32(GUEST_EA(handle), (u32)i);
             printf("[sceNpTrophy] CreateHandle() -> handle=%d\n", i);
             return CELL_OK;

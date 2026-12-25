@@ -213,11 +213,35 @@ void cellPad_record_to(const char* path);
 /* For a port's settings window (Windows): the name [keyboard] uses for a
  * virtual-key code, or NULL when it has none. */
 const char* ps3_pad_key_name(int vk);
+/* And back: the code of a key by that name, 0 for none. */
+int ps3_pad_key_vk(const char* name);
 
 /* For a port's settings window (Windows): how many controllers there are, and
  * in out the first one's name and what reads it ("... (XInput)", "... (SDL3)"),
  * as input.api = api would have it (NULL: as the setting has it). Only looks. */
 int ps3_pad_host_describe(const char* api, char* out, size_t n);
+
+/* The same window moved by a controller, before the game runs (Windows): the
+ * first one as it is now, read through input.api = api. Sticks -32768..32767,
+ * up positive, no dead zone; triggers 0..255; buttons as CELL_PAD_CTRL_*, not
+ * moved by input.map_*. 0: there is none. Then its motors (0..65535; 0, 0
+ * stops them), and _done before the game starts. */
+typedef struct PS3PadHost {
+    u16   buttons;
+    short lx, ly, rx, ry;
+    u8    l2, r2;
+} PS3PadHost;
+int  ps3_pad_host_read(const char* api, PS3PadHost* out);
+int  ps3_pad_host_rumble(unsigned low, unsigned high);
+/* Which one, where there are more: those there are (up to max; how many), the
+ * place of the one that is read (-1: none is), and another chosen by its id. */
+typedef struct PS3PadHostName {
+    int  id;
+    char name[96];
+} PS3PadHostName;
+int  ps3_pad_host_list(const char* api, PS3PadHostName* out, int max, int* reading);
+void ps3_pad_host_pick(int id);
+void ps3_pad_host_done(void);
 
 #ifdef __cplusplus
 }

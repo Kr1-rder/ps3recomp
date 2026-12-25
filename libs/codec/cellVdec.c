@@ -45,6 +45,21 @@ static u64 vdec_now_ms(void)
  * Internal state
  * -----------------------------------------------------------------------*/
 #define MAX_VDEC 4
+/* Two locks. VDEC_LOCK guards the slots and their picture queues, and is only held for a moment.
+ * DEC_LOCK(slot) guards that slot's decoder (ff) and is held for a whole decode. A picture used to be decoded, and
+ * one converted, under the one lock: the title's display thread, asking for a picture that was ready, waited for the
+ * next one to be decoded. Order: DEC_LOCK, then VDEC_LOCK; neither is held while the title's callback runs. */
+#ifdef _WIN32
+static SRWLOCK s_dec_lock[MAX_VDEC];   /* zero is SRWLOCK_INIT */
+#define DEC_LOCK(slot)   AcquireSRWLockExclusive(&s_dec_lock[slot])
+#define DEC_UNLOCK(slot) ReleaseSRWLockExclusive(&s_dec_lock[slot])
+#else
+static pthread_mutex_t s_dec_lock[MAX_VDEC] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER };
+#define DEC_LOCK(slot)   pthread_mutex_lock(&s_dec_lock[slot])
+#define DEC_UNLOCK(slot) pthread_mutex_unlock(&s_dec_lock[slot])
+#endif
+
 #define VDEC_QUEUE   32   /* decoded pictures waiting for GetPicture */
 #define VDEC_BUSY_AT 16   /* refuse new AUs past this many (EndSeq can add more) */
 #define VDEC_AU_RING 64   /* AUs remembered for pictures that come out late */
@@ -119,12 +134,13 @@ static void vdec_queue_clear(VdecSlot* v)
     v->qHead = v->qCount = 0;
 }
 
-/* vdec_ff_emit_fn: queue a decoded picture under the item of the AU it was
+/* vdec_ff_emit_fn (the caller holds DEC_LOCK): queue a decoded picture under the item of the AU it was
  * decoded from. Pictures leave the decoder in display order, so with B-frames
  * that is not the AU just submitted; the token is that AU's auCount. */
 static void vdec_on_picture(void* ctx, const VdecFfPicture* pic)
 {
     VdecSlot* v = (VdecSlot*)ctx;
+    VDEC_LOCK();
     if (v->qCount == VDEC_QUEUE) {
         printf("[cellVdec] picture queue full; dropping the oldest\n");
         free(v->queue[v->qHead].yuv);
@@ -158,6 +174,7 @@ static void vdec_on_picture(void* ctx, const VdecFfPicture* pic)
     v->qCount++;
     v->newPics++;
     v->picsDecoded++;
+    VDEC_UNLOCK();
 }
 
 /* PICOUT for each picture the last decoder call queued. The count is taken
@@ -202,12 +219,15 @@ static void* vdec_idle_thread(void* arg)
         usleep(50 * 1000);
 #endif
         for (CellVdecHandle h = 0; h < MAX_VDEC; h++) {
-            VDEC_LOCK();
+            DEC_LOCK(h);
             VdecSlot* v = &s_vdec[h];
             int drained = 0;
-            if (v->in_use && v->ff && v->seqStarted && !v->idleDrained &&
+            VDEC_LOCK();
+            const int due = v->in_use && v->ff && v->seqStarted && !v->idleDrained &&
                 v->qCount == 0 && v->picsDecoded < v->auCount && v->lastAuMs &&
-                vdec_now_ms() - v->lastAuMs >= idle_ms) {
+                vdec_now_ms() - v->lastAuMs >= idle_ms;
+            VDEC_UNLOCK();
+            if (due) {
                 v->idleDrained = 1;
                 vdec_ff_drain(v->ff, vdec_on_picture, v);
                 printf("[cellVdec] handle %u idle %llu ms: drained to %u of %u pictures\n",
@@ -215,7 +235,7 @@ static void* vdec_idle_thread(void* arg)
                        v->picsDecoded, v->auCount);
                 drained = 1;
             }
-            VDEC_UNLOCK();
+            DEC_UNLOCK(h);
             if (drained)
                 vdec_notify_new_pics(h);
         }
@@ -284,15 +304,21 @@ s32 cellVdecOpen(const CellVdecType* type, const CellVdecResource* res,
         return (s32)CELL_VDEC_ERROR_ARG;
 
     for (int i = 0; i < MAX_VDEC; i++) {
-        if (!s_vdec[i].in_use) {
-            VDEC_LOCK();
+        DEC_LOCK(i);
+        VDEC_LOCK();
+        /* looked at under the lock: two opens at once must not both take this slot */
+        const int free_slot = !s_vdec[i].in_use;
+        if (free_slot) {
             memset(&s_vdec[i], 0, sizeof(VdecSlot));
             s_vdec[i].in_use = 1;
             s_vdec[i].codecType = codec_type;
             s_vdec[i].cbFunc = cb_ea ? vm_read32(cb_ea + 0) : 0;
             s_vdec[i].cbArg  = cb_ea ? vm_read32(cb_ea + 4) : 0;
-            s_vdec[i].ff = vdec_ff_open(codec_type);
-            VDEC_UNLOCK();
+        }
+        VDEC_UNLOCK();
+        if (free_slot) s_vdec[i].ff = vdec_ff_open(codec_type);
+        DEC_UNLOCK(i);
+        if (free_slot) {
             vm_write32((u32)(uintptr_t)handle, (u32)VDEC_HANDLE_OF(i));
             printf("[cellVdec] Open -> handle=%u\n", (u32)VDEC_HANDLE_OF(i));
             if (s_vdec[i].ff) {
@@ -329,6 +355,7 @@ s32 cellVdecClose(CellVdecHandle handle)
     if (handle >= MAX_VDEC || !s_vdec[handle].in_use)
         return (s32)CELL_VDEC_ERROR_ARG;
 
+    DEC_LOCK(handle);
     VDEC_LOCK();
     if (s_vdec[handle].ff) {
         vdec_queue_clear(&s_vdec[handle]);
@@ -337,6 +364,7 @@ s32 cellVdecClose(CellVdecHandle handle)
     }
     s_vdec[handle].in_use = 0;
     VDEC_UNLOCK();
+    DEC_UNLOCK(handle);
     return CELL_OK;
 }
 
@@ -348,6 +376,7 @@ s32 cellVdecStartSeq(CellVdecHandle handle)
     if (handle >= MAX_VDEC || !s_vdec[handle].in_use)
         return (s32)CELL_VDEC_ERROR_ARG;
 
+    DEC_LOCK(handle);
     VDEC_LOCK();
     s_vdec[handle].seqStarted = 1;
     if (s_vdec[handle].ff) {
@@ -361,6 +390,7 @@ s32 cellVdecStartSeq(CellVdecHandle handle)
         s_vdec[handle].idleDrained = 0;
     }
     VDEC_UNLOCK();
+    DEC_UNLOCK(handle);
     return CELL_OK;
 }
 
@@ -374,12 +404,12 @@ s32 cellVdecEndSeq(CellVdecHandle handle)
 
     /* Pictures the decoder still holds for reordering come out now, each
      * with its PICOUT, before SEQDONE. */
-    VDEC_LOCK();
+    DEC_LOCK(handle);
     s_vdec[handle].seqStarted = 0;
     const int ff = s_vdec[handle].ff != NULL;
     if (ff)
         vdec_ff_drain(s_vdec[handle].ff, vdec_on_picture, &s_vdec[handle]);
-    VDEC_UNLOCK();
+    DEC_UNLOCK(handle);
     if (ff)
         vdec_notify_new_pics(handle);
 
@@ -423,20 +453,29 @@ s32 cellVdecDecodeAu(CellVdecHandle handle, s32 mode, const CellVdecAuInfo* auIn
                  (unsigned long long)au.pts); }
 
     if (v->ff) {
+        DEC_LOCK(handle);
+        if (!v->in_use || !v->ff) {            /* closed while this waited */
+            DEC_UNLOCK(handle);
+            return (s32)CELL_VDEC_ERROR_ARG;
+        }
         VDEC_LOCK();
-        if (v->qCount >= VDEC_BUSY_AT) {
-            VDEC_UNLOCK();
+        const int full = v->qCount >= VDEC_BUSY_AT;
+        if (!full) {
+            v->auCount++;
+            v->aus[v->auCount % VDEC_AU_RING] = au;
+            v->newPics = 0;
+        }
+        VDEC_UNLOCK();
+        if (full) {
+            DEC_UNLOCK(handle);
             return (s32)CELL_VDEC_ERROR_BUSY;  /* title must take pictures */
         }
-        v->auCount++;
-        v->aus[v->auCount % VDEC_AU_RING] = au;
-        v->newPics = 0;
         if (au.size)   /* an empty packet would mean end of stream to FFmpeg */
             vdec_ff_decode(v->ff, vm_ptr8(au.startAddr), au.size, v->auCount,
                            vdec_on_picture, v);
         v->lastAuMs = vdec_now_ms();
         v->idleDrained = 0;
-        VDEC_UNLOCK();
+        DEC_UNLOCK(handle);
         vdec_notify(handle, CELL_VDEC_MSG_TYPE_AUDONE, CELL_OK);
         vdec_notify_new_pics(handle);
         return CELL_OK;
@@ -585,11 +624,17 @@ s32 cellVdecGetPicItem(CellVdecHandle handle, const CellVdecPicItem** picItem)
  * that only pace playback on PICOUT/GetPicture run as they should. */
 static s32 vdec_take_picture(VdecSlot* v, u32 dst, u32 type, u32 matrix, u8 alpha)
 {
-    if (!v->qCount)
+    VDEC_LOCK();
+    if (!v->qCount) {
+        VDEC_UNLOCK();
         return (s32)CELL_VDEC_ERROR_EMPTY;
-    VdecPic* q = &v->queue[v->qHead];
+    }
+    const VdecPic pic = v->queue[v->qHead];            /* off the queue, so it is ours to convert unlocked */
+    const VdecPic* q = &pic;
+    v->queue[v->qHead].yuv = NULL;
     v->qHead = (v->qHead + 1) % VDEC_QUEUE;
     v->qCount--;
+    VDEC_UNLOCK();
     /* VDEC_PICLOG=1: the first pictures handed out, with where they went, then
      * every 1000th and the last few before the AU count. */
     { static int s_pl = -1; static unsigned s_n = 0;
@@ -602,7 +647,6 @@ static s32 vdec_take_picture(VdecSlot* v, u32 dst, u32 type, u32 matrix, u8 alph
         vdec_store_picture(dst, q->yuv, q->item.width, q->item.height,
                            type, matrix, alpha);
     free(q->yuv);
-    q->yuv = NULL;
     return CELL_OK;
 }
 
@@ -614,11 +658,8 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
         return (s32)CELL_VDEC_ERROR_ARG;
     VdecSlot* v = &s_vdec[handle];
     if (v->ff) {
-        VDEC_LOCK();
-        s32 rc = vdec_take_picture(v, dst, vm_read32(fmt_ea + 0),
-                                   vm_read32(fmt_ea + 4), vm_read8(fmt_ea + 8));
-        VDEC_UNLOCK();
-        return rc;
+        return vdec_take_picture(v, dst, vm_read32(fmt_ea + 0),
+                                 vm_read32(fmt_ea + 4), vm_read8(fmt_ea + 8));
     }
     if (!v->hasPic)
         return (s32)CELL_VDEC_ERROR_EMPTY;
@@ -667,11 +708,8 @@ s32 cellVdecGetPictureExt(CellVdecHandle handle, const void* format,
         return CELL_OK;
     if (!fmt_ea)
         return (s32)CELL_VDEC_ERROR_ARG;
-    VDEC_LOCK();
-    s32 rc = vdec_take_picture(&s_vdec[handle], dst, vm_read32(fmt_ea + 0),
-                               vm_read32(fmt_ea + 4), vm_read8(fmt_ea + 0xC));
-    VDEC_UNLOCK();
-    return rc;
+    return vdec_take_picture(&s_vdec[handle], dst, vm_read32(fmt_ea + 0),
+                             vm_read32(fmt_ea + 4), vm_read8(fmt_ea + 0xC));
 }
 
 s32 cellVdecSetFrameRate(CellVdecHandle handle, u32 frameRateCode)

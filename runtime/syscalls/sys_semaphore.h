@@ -35,6 +35,8 @@ typedef struct sys_semaphore_info {
     int32_t  max_value;
     int32_t  waiters;    /* threads currently parked in wait() */
 
+    /* A create clears what is above; the rest is made once per slot and kept. */
+    int      sync_ready;
 #ifdef _WIN32
     HANDLE   sem_handle;
     CRITICAL_SECTION value_lock;  /* protects value for get_value/post */

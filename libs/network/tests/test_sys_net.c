@@ -415,6 +415,28 @@ int main(void)
         assert(C1("socketclose", u) == 0);
     }
 
+    /* SO_RCVTIMEO: a blocking recvfrom, recv or accept with nothing to read ends with EWOULDBLOCK when it is up,
+     * and data still arrives inside it. */
+    {
+        int32_t u = C3("socket", SYS_NET_AF_INET, SYS_NET_SOCK_DGRAM, 0);
+        put_sockaddr(ADDR_A, LOOP, 0);
+        assert(C3("bind", u, ADDR_A, 16) == 0);
+        vm_write64(OPT, 0);
+        vm_write64(OPT + 8, 120000);
+        assert(C5("setsockopt", u, SYS_NET_SOL_SOCKET, SYS_NET_SO_RCVTIMEO, OPT, 16) == 0);
+        assert(C5("setsockopt", l, SYS_NET_SOL_SOCKET, SYS_NET_SO_RCVTIMEO, OPT, 16) == 0);
+        uint64_t t0 = wait_now_ms();
+        assert((uint32_t)call("recvfrom", u, BUF, 64, 0, 0, 0) == 0x80010223u && errno_cell() == SYS_NET_EWOULDBLOCK);
+        assert((uint32_t)call("recv", u, BUF, 64, 0, 0, 0) == 0x80010223u && errno_cell() == SYS_NET_EWOULDBLOCK);
+        assert((uint32_t)C3("accept", l, ADDR_B, LEN) == 0x80010223u && errno_cell() == SYS_NET_EWOULDBLOCK);
+        assert(wait_now_ms() - t0 >= 350 && wait_now_ms() - t0 < 3000);
+        vm_write32(LEN, 16);
+        assert(C3("getsockname", u, ADDR_A, LEN) == 0);
+        assert(call("sendto", b, BUF, 5, 0, ADDR_A, 16) == 5);
+        assert(call("recvfrom", u, BUF, 64, 0, 0, 0) == 5);
+        assert(C1("socketclose", u) == 0);
+    }
+
     /* A bad fd is EBADF (9), and closing works. */
     assert((uint32_t)C1("socketclose", 99) == 0x80010209u && errno_cell() == SYS_NET_EBADF);
     assert(C1("socketclose", a) == 0 && C1("socketclose", b) == 0);

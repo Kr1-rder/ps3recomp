@@ -4,8 +4,8 @@
 #define PS3RECOMP_RSX_LOOK_H
 
 #include <stdint.h>
-#include "sys_dialog.h"
-#include "sys_menu.h"
+#include "../system/sys_dialog.h"
+#include "../system/sys_menu.h"
 
 #ifdef __cplusplus
 extern "C" {

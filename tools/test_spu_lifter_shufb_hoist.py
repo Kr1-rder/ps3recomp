@@ -6,7 +6,8 @@ The fixture's loop has four shufb: two on a control nothing in the loop writes
 ($6, twice, and $8), one on a control the loop counts up ($11). Lifted, the
 loop head gets spu_shufc_prep for $6 and $8 and those three shufb become
 spu_shufb_pre; the one on $11 stays spu_shufb. A call in the loop, or a branch
-into its head from before it, leaves every shufb as it is. Built and run against
+into its head from before it, a jump to a constant (brsl $rX, .+4; ai; bid $rX)
+included, leaves every shufb as it is. Built and run against
 the lift without the hoist, on random registers whose controls cover every
 selector class, every register and the PC must come out the same.
 
@@ -29,7 +30,7 @@ RUNTIME = TOOLS.parent / 'runtime' / 'spu'
 sys.path.insert(0, str(TOOLS))
 
 from spu_disasm import disassemble_spu  # noqa: E402
-from spu_lifter import SPULifter  # noqa: E402
+from spu_lifter import SPULifter, compute_pc_jumps  # noqa: E402
 
 
 def ri16(op9, i16, rt):
@@ -64,7 +65,13 @@ PROGRAM = [
     ri16(0x042, (0x04 - 0x1C) >> 2, 10),    # 0x1C brnz  $10, 0x04
     BI_R0,                                  # 0x20 bi    $0
 ]
-BOUNDS = [(0x00, 0x24)]
+# The SDK's "interrupts off, go on at the next instruction", which here is the loop.
+PC_JUMP_PROGRAM = [
+    PROGRAM[0],                             # 0x00 il    $10, 3
+    ri16(0x066, 1, 20),                     # 0x04 brsl  $20, 0x08
+    ri10(0x1C, 8, 20, 20),                  # 0x08 ai    $20, $20, 8
+    rr(0x1A8, 0x20, 20, 0),                 # 0x0C bid   $20                -> 0x10
+] + PROGRAM[1:]
 
 DRIVER = r'''
 #include "spu_context.h"
@@ -122,9 +129,11 @@ int main(void)
 def lift(program=PROGRAM, hoist=True, prefix=""):
     insns = disassemble_spu(b''.join(struct.pack('>I', w) for w in program), 0)
     lifter = SPULifter(prefix=prefix)
-    lifter.func_starts = {s for s, _ in BOUNDS}
+    bounds = [(0, 4 * len(program))]
+    lifter.func_starts = {s for s, _ in bounds}
+    lifter.pc_jump = compute_pc_jumps(insns)
     lifter.shufb_hoist = hoist
-    for s, e in BOUNDS:
+    for s, e in bounds:
         lifter.lift_function(insns, s, e)
     return lifter
 
@@ -156,6 +165,10 @@ class ShufbHoistShape(unittest.TestCase):
         entry = list(PROGRAM)
         entry[0] = ri16(0x040, (0x04 - 0x00) >> 2, 10)          # brz $10, 0x04: into the head from before
         self.assertNotIn('spu_shufb_pre', body(lift(entry)))
+        # The goto of a jump to a constant lands on the head's label, past the preparation.
+        text = body(lift(PC_JUMP_PROGRAM))
+        self.assertIn('goto loc_00000010;', text)
+        self.assertNotIn('spu_shufb_pre', text)
 
 
 class ShufbHoistRun(unittest.TestCase):

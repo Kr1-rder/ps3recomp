@@ -92,6 +92,57 @@ static const int s_days_in_month[12] = {
     31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 };
 
+/* Unix seconds to a UTC date, and back, for every date a tick can hold (year 1 on). The CRT's own calls stop short:
+ * on Windows gmtime_s fails before 1970 and after 3000 and fills every field with -1, which came out as a wrong date
+ * and, in the RFC 2822 text, as a name read from before its table. Days are counted from 0000-03-01, so a leap day
+ * is the last of its year (400 years = 146097 days). */
+static void rtc_gmtime(s64 unix_sec, struct tm* out)
+{
+    s64 days = unix_sec / 86400, sec = unix_sec % 86400;
+    if (sec < 0) { sec += 86400; days--; }
+    const s64 z = days + 719468;                               /* from 0000-03-01 */
+    const s64 era = (z >= 0 ? z : z - 146096) / 146097;
+    const s64 doe = z - era * 146097;                          /* 0..146096 */
+    const s64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const s64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);   /* from March 1 */
+    const s64 mp  = (5 * doy + 2) / 153;                       /* 0 = March */
+    memset(out, 0, sizeof *out);
+    out->tm_mday = (int)(doy - (153 * mp + 2) / 5 + 1);
+    out->tm_mon  = (int)(mp < 10 ? mp + 2 : mp - 10);
+    out->tm_year = (int)(yoe + era * 400 + (out->tm_mon < 2) - 1900);
+    out->tm_hour = (int)(sec / 3600);
+    out->tm_min  = (int)(sec / 60 % 60);
+    out->tm_sec  = (int)(sec % 60);
+    out->tm_wday = (int)(((days + 4) % 7 + 7) % 7);            /* 1970-01-01 was a Thursday */
+}
+
+/* Fields outside their range carry over, as with timegm. */
+static s64 rtc_timegm(const struct tm* t)
+{
+    s64 y = (s64)t->tm_year + 1900 + t->tm_mon / 12;
+    int m = t->tm_mon % 12;
+    if (m < 0) { m += 12; y--; }
+    if (m < 2) y--;
+    const s64 era = (y >= 0 ? y : y - 399) / 400;
+    const s64 yoe = y - era * 400;
+    const s64 doy = (153 * (m < 2 ? m + 10 : m - 2) + 2) / 5;
+    const s64 days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy + t->tm_mday - 1 - 719468;
+    return days * 86400 + (s64)t->tm_hour * 3600 + (s64)t->tm_min * 60 + t->tm_sec;
+}
+
+/* How far the PC's local time is ahead of UTC now, summer time included. */
+static s64 rtc_local_offset(void)
+{
+    const time_t now = time(NULL);
+    struct tm local_tm;
+#ifdef _WIN32
+    localtime_s(&local_tm, &now);
+#else
+    localtime_r(&now, &local_tm);
+#endif
+    return rtc_timegm(&local_tm) - (s64)now;
+}
+
 /* Day of week names for RFC formatting */
 static const char* s_dow_names[] = {
     "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
@@ -187,11 +238,7 @@ s32 cellRtcGetCurrentClock(CellRtcDateTime* pClock, s32 iTimeZone)
     u32 usec = (u32)(host_usec % USEC_PER_SEC);
 
     struct tm tm_val;
-#ifdef _WIN32
-    gmtime_s(&tm_val, &t);
-#else
-    gmtime_r(&t, &tm_val);
-#endif
+    rtc_gmtime((s64)t, &tm_val);
     CellRtcDateTime dt;
     tm_to_datetime(&tm_val, usec, &dt);
     rtc_dt_write(pClock, &dt);
@@ -230,11 +277,7 @@ s32 cellRtcGetCurrentClockUtc(CellRtcDateTime* pClock)
     u32 usec = (u32)(host_usec % USEC_PER_SEC);
 
     struct tm utc_tm;
-#ifdef _WIN32
-    gmtime_s(&utc_tm, &t);
-#else
-    gmtime_r(&t, &utc_tm);
-#endif
+    rtc_gmtime((s64)t, &utc_tm);
 
     CellRtcDateTime dt_u;
     tm_to_datetime(&utc_tm, usec, &dt_u);
@@ -355,20 +398,7 @@ s32 cellRtcConvertLocalTimeToUtc(const CellRtcTick* pLocalTime, CellRtcTick* pUt
     if (!pLocalTime || !pUtc)
         return CELL_EINVAL;
 
-    /* Get local-to-UTC offset using the C runtime */
-    time_t now = time(NULL);
-    struct tm local_tm, utc_tm;
-#ifdef _WIN32
-    localtime_s(&local_tm, &now);
-    gmtime_s(&utc_tm, &now);
-#else
-    localtime_r(&now, &local_tm);
-    gmtime_r(&now, &utc_tm);
-#endif
-
-    time_t local_t = mktime(&local_tm);
-    time_t utc_t   = mktime(&utc_tm);
-    s64 offset_sec = (s64)(local_t - utc_t);
+    const s64 offset_sec = rtc_local_offset();
 
     rtc_tick_write(pUtc, rtc_tick_read(pLocalTime) - (u64)(offset_sec * (s64)USEC_PER_SEC));
     return CELL_OK;
@@ -379,19 +409,7 @@ s32 cellRtcConvertUtcToLocalTime(const CellRtcTick* pUtc, CellRtcTick* pLocalTim
     if (!pUtc || !pLocalTime)
         return CELL_EINVAL;
 
-    time_t now = time(NULL);
-    struct tm local_tm, utc_tm;
-#ifdef _WIN32
-    localtime_s(&local_tm, &now);
-    gmtime_s(&utc_tm, &now);
-#else
-    localtime_r(&now, &local_tm);
-    gmtime_r(&now, &utc_tm);
-#endif
-
-    time_t local_t = mktime(&local_tm);
-    time_t utc_t   = mktime(&utc_tm);
-    s64 offset_sec = (s64)(local_t - utc_t);
+    const s64 offset_sec = rtc_local_offset();
 
     rtc_tick_write(pLocalTime, rtc_tick_read(pUtc) + (u64)(offset_sec * (s64)USEC_PER_SEC));
     return CELL_OK;
@@ -408,11 +426,7 @@ s32 cellRtcFormatRfc2822(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
 
     time_t t = (time_t)unix_time;
     struct tm tm_val;
-#ifdef _WIN32
-    gmtime_s(&tm_val, &t);
-#else
-    gmtime_r(&t, &tm_val);
-#endif
+    rtc_gmtime((s64)t, &tm_val);
 
     s32 tz_h = iTimeZoneMinutes / 60;
     s32 tz_m = abs(iTimeZoneMinutes) % 60;
@@ -441,11 +455,7 @@ s32 cellRtcFormatRfc3339(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
 
     time_t t = (time_t)unix_time;
     struct tm tm_val;
-#ifdef _WIN32
-    gmtime_s(&tm_val, &t);
-#else
-    gmtime_r(&t, &tm_val);
-#endif
+    rtc_gmtime((s64)t, &tm_val);
 
     if (iTimeZoneMinutes == 0) {
         sprintf(rtc_str(pszDateTime), "%04d-%02d-%02dT%02d:%02d:%02dZ",
@@ -476,6 +486,8 @@ s32 cellRtcGetDayOfWeek(s32 year, s32 month, s32 day)
 {
     /* Tomohiko Sakamoto's algorithm */
     static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if (month < 1 || month > 12)
+        return CELL_EINVAL;
     int y = year;
     if (month < 3) y -= 1;
     return (y + y/4 - y/100 + y/400 + t[month - 1] + day) % 7;
@@ -503,11 +515,7 @@ s32 cellRtcSetTick(CellRtcDateTime* pDateTime, const CellRtcTick* pTick)
 
     time_t t = (time_t)unix_time;
     struct tm tm_val;
-#ifdef _WIN32
-    gmtime_s(&tm_val, &t);
-#else
-    gmtime_r(&t, &tm_val);
-#endif
+    rtc_gmtime((s64)t, &tm_val);
 
     {
         CellRtcDateTime dt_s;
@@ -525,12 +533,8 @@ s32 cellRtcGetTick(const CellRtcDateTime* pDateTime, CellRtcTick* pTick)
     CellRtcDateTime dt_g;
     rtc_dt_read(pDateTime, &dt_g);
     struct tm t = datetime_to_tm(&dt_g);
-#ifdef _WIN32
-    time_t tt = _mkgmtime(&t);
-#else
-    time_t tt = timegm(&t);
-#endif
+    const s64 tt = rtc_timegm(&t);
 
-    rtc_tick_write(pTick, time_t_to_tick((s64)tt) + dt_g.microsecond);
+    rtc_tick_write(pTick, time_t_to_tick(tt) + dt_g.microsecond);
     return CELL_OK;
 }

@@ -68,18 +68,10 @@ static void sys_initialize_tls(ppu_context* ctx)
  * lands here) paced the intro at ~1/10th speed: video decoded at <1 fps,
  * the audio preload threshold took forever to fill (movie stayed silent),
  * and every frontend animation timed off it crawled. */
+extern "C" uint64_t lv2_system_time_us(void);   /* syscalls/sys_timer.c */
 static void sys_time_get_system_time(ppu_context* ctx)
 {
-#ifdef _WIN32
-    static LARGE_INTEGER s_freq, s_base;
-    if (!s_freq.QuadPart) { QueryPerformanceFrequency(&s_freq); QueryPerformanceCounter(&s_base); }
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    ctx->gpr[3] = (uint64_t)((now.QuadPart - s_base.QuadPart) * 1000000ull / (uint64_t)s_freq.QuadPart);
-#else
-    /* The same host clock as the timebase (sys_timer.h), so guest code that
-     * mixes mftb and this stays consistent. */
-    ctx->gpr[3] = host_monotonic_ns() / 1000ull;
-#endif
+    ctx->gpr[3] = lv2_system_time_us();     /* the clock lv2 timers expire on too */
 }
 
 /* sys_process_is_stack(u32 addr) -> 1 if addr is in the stack region. We model
@@ -371,7 +363,7 @@ static void sys_lwmutex_trylock(ppu_context* ctx)
             ctx->gpr[3] = 0;
             return;
         }
-        if (!lwm_try(sl0)) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu; return; } // EBUSY
+        if (!lwm_try(sl0)) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Au; return; } // EBUSY
     }
     if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm); if (sl) { sl->holder = (long)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); } }
     vm_write32(lwm + LWM_OWNER, self);
@@ -488,18 +480,19 @@ static void sys_ppu_thread_get_id(ppu_context* ctx)
  * search_and_map just needs a non-zero id to track. */
 /* id -> size so sys_mmapper_search_and_map (lv2 337) can lay blocks out
  * without overlap. Ids are dense from 0x1000. */
-static uint32_t s_mm_sizes[256];
+#define MM_SIZES_MAX 4096     /* ids are never used again: enough for a long session */
+static uint32_t s_mm_sizes[MM_SIZES_MAX];
 static uint32_t s_mmapper_next_id = 0x1000;
 extern "C" uint32_t ps3_mmapper_block_size(uint32_t mem_id)
 {
     uint32_t i = mem_id - 0x1000u;
-    return (i < 256) ? s_mm_sizes[i] : 0;
+    return (i < MM_SIZES_MAX) ? s_mm_sizes[i] : 0;
 }
 
 static uint32_t mmapper_new_id(uint32_t size)
 {
-    uint32_t id = s_mmapper_next_id++;
-    if (id - 0x1000u < 256) s_mm_sizes[id - 0x1000u] = size;
+    uint32_t id = __atomic_fetch_add(&s_mmapper_next_id, 1, __ATOMIC_RELAXED);
+    if (id - 0x1000u < MM_SIZES_MAX) s_mm_sizes[id - 0x1000u] = size;
     return id;
 }
 

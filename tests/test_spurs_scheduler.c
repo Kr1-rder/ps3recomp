@@ -139,6 +139,30 @@ static void register_pm(unsigned ea,unsigned byte,spu_lifted_entry_fn fn,int ima
     memset(vm_base+ea,byte,16);
     spu_workload_register_img(spu_workload_fingerprint(vm_base+ea,16),fn,image,"manufactured scheduler fixture");
 }
+/* Two threads that touch a flag nobody initialized get one slot; initializing it again keeps it. */
+static atomic_int ef_go;
+static void* ef_get(void* out)
+{
+    while(!atomic_load(&ef_go)) {}
+    for(unsigned i=0;i<16;i++)((EventFlagSync**)out)[i]=ef_sync_get(0xA000+i*0x80);
+    return NULL;
+}
+static void event_flag_slots(void)
+{
+    EventFlagSync* got[2][16];
+    pthread_t t[2];
+    for(int i=0;i<2;i++)assert(!pthread_create(&t[i],NULL,ef_get,got[i]));
+    atomic_store(&ef_go,1);
+    for(int i=0;i<2;i++)pthread_join(t[i],NULL);
+    for(unsigned i=0;i<16;i++) {
+        assert(got[0][i] && got[0][i]==got[1][i] && got[0][i]->ea==0xA000+i*0x80);
+        for(unsigned k=0;k<i;k++)assert(got[0][i]!=got[0][k]);
+    }
+    vm_write16(0xA000,0xFFFF);
+    assert(cellSpursEventFlagInitialize((CellSpursTaskset*)0xB000,(CellSpursEventFlag*)0xA000,0,3)==0);
+    assert(ef_sync_find(0xA000)==got[0][0] && !vm_read16(0xA000));
+    puts("SPURS event flag slots: one per flag, kept over a second initialize PASS");
+}
 int main(void)
 {
     vm_base=calloc(1,ppu_vm_size);assert(vm_base);
@@ -261,6 +285,15 @@ int main(void)
     assert(!pthread_create(&a,NULL,error_direct,(void*)0));assert(!pthread_create(&b,NULL,error_direct,(void*)1));
     pthread_join(a,NULL);pthread_join(b,NULL);assert(direct_rc[0]==-2 && direct_rc[1]==0);
     spurs_policy_release_instance(0x11000);spurs_policy_release_instance(0x12000);
+    /* A maximum above 8 SPUs is 8: in a 32-workload instance's 4 bits 16 would be 0. */
+    memset(vm_base+0x1000,0,0x2000);memset(vm_base+0x8020,0,8);
+    assert(spurs_initialize_common(0x4000,1,NULL,SPURS_INST2_SIZE)==0);
+    assert(cellSpursAddWorkload((CellSpurs*)0x4000,(u32*)0x8000,(void*)0x9200,16,0,(u8*)0x8020,1,16)==0);
+    assert(wkl_count_get(0x4000,SPURS_WKL_MAXCONT,vm_read32(0x8000),1)==8);
+    assert(cellSpursSetMaxContention((CellSpurs*)0x4000,vm_read32(0x8000),16)==0);
+    assert(wkl_count_get(0x4000,SPURS_WKL_MAXCONT,vm_read32(0x8000),1)==8);
+    finalize(0x4000);
+    event_flag_slots();
     puts("SPURS same workload/lane across instances retains separate LS and TLS exit classification PASS");
     free(vm_base);return 0;
 }

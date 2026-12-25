@@ -95,7 +95,7 @@ int main(void)
     port = ntohs(a.sin_port);
     if (cellHttpInit(NULL, 0) != CELL_OK ||
         cellHttpCreateClient((CellHttpClientId*)(uintptr_t)CLIENT) != CELL_OK) { puts("FAIL: init"); return 1; }
-    client = *(CellHttpClientId*)(vm_base + CLIENT);   /* written host-endian */
+    client = vm_read32(CLIENT);
 
     char body[BODY_LEN];
     for (int i = 0; i < BODY_LEN; i++) body[i] = (char)('a' + i % 26);

@@ -117,7 +117,10 @@ typedef struct sys_event_flag_info {
     uint32_t type;       /* single / multi waiter */
     char     name[8];
     uint64_t pattern;    /* 64-bit flag word */
+    int      waiters;    /* threads inside sys_event_flag_wait, under the lock */
 
+    /* A create clears what is above; the lock and condition are made once per slot and kept. */
+    int      sync_ready;
 #ifdef _WIN32
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE cv;

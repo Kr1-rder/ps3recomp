@@ -3,8 +3,12 @@
  */
 
 #include "sys_rwlock.h"
+#include "sys_timer.h"   /* lv2_usec_deadline */
 #include "../memory/vm.h"
 #include <string.h>
+#ifndef _WIN32
+#include <time.h>
+#endif
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -27,6 +31,60 @@ static void rwlock_set_writer(sys_rwlock_info* r, uint64_t tid)
 }
 #endif
 
+/* Two threads creating at once must not take the same slot. */
+#ifdef _WIN32
+static SRWLOCK s_table_lock = SRWLOCK_INIT;
+static void table_lock(void)   { AcquireSRWLockExclusive(&s_table_lock); }
+static void table_unlock(void) { ReleaseSRWLockExclusive(&s_table_lock); }
+#else
+static pthread_mutex_t s_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static void table_lock(void)   { pthread_mutex_lock(&s_table_lock); }
+static void table_unlock(void) { pthread_mutex_unlock(&s_table_lock); }
+#endif
+
+static int try_read(sys_rwlock_info* r)
+{
+#ifdef _WIN32
+    return TryAcquireSRWLockShared(&r->srw) != 0;
+#else
+    return pthread_rwlock_tryrdlock(&r->rwl) == 0;
+#endif
+}
+
+static int try_write(sys_rwlock_info* r)
+{
+#ifdef _WIN32
+    return TryAcquireSRWLockExclusive(&r->srw) != 0;
+#else
+    return pthread_rwlock_trywrlock(&r->rwl) == 0;
+#endif
+}
+
+/* Take the lock with a timeout. Neither SRWLOCK nor every pthread has a timed acquire, so try until the deadline, as
+ * sys_mutex_lock does: a successful try is the acquire, there is no signal to miss. Returns 0 when the time is up. */
+static int timed_acquire(sys_rwlock_info* r, int (*try_lock)(sys_rwlock_info*), uint64_t timeout_us)
+{
+#ifdef _WIN32
+    const int64_t deadline = lv2_usec_deadline(timeout_us);
+    while (!try_lock(r)) {
+        if (lv2_deadline_passed(deadline)) return 0;
+        if (timeout_us < 1000) SwitchToThread();
+        else                   Sleep(1);
+    }
+#else
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (!try_lock(r)) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const int64_t us = (int64_t)(now.tv_sec - start.tv_sec) * 1000000 + (now.tv_nsec - start.tv_nsec) / 1000;
+        if ((uint64_t)us >= timeout_us) return 0;
+        const struct timespec nap = { 0, timeout_us < 1000 ? 20000 : 500000 };
+        nanosleep(&nap, NULL);
+    }
+#endif
+    return 1;
+}
+
 static void write_be32(uint32_t addr, uint32_t val)
 {
     uint32_t* p = (uint32_t*)vm_to_host(addr);
@@ -48,12 +106,15 @@ int64_t sys_rwlock_create(ppu_context* ctx)
     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);
     uint32_t attr_addr   = LV2_ARG_PTR(ctx, 1);
 
+    table_lock();
     int slot = -1;
     for (int i = 0; i < SYS_RWLOCK_MAX; i++) {
         if (!g_sys_rwlocks[i].active) { slot = i; break; }
     }
-    if (slot < 0)
+    if (slot < 0) {
+        table_unlock();
         return (int64_t)(int32_t)CELL_EAGAIN;
+    }
 
     sys_rwlock_info* r = &g_sys_rwlocks[slot];
     memset(r, 0, sizeof(*r));
@@ -85,6 +146,7 @@ int64_t sys_rwlock_create(ppu_context* ctx)
         write_be32(id_out_addr, rwlock_id);
     }
 
+    table_unlock();
     return CELL_OK;
 }
 
@@ -95,23 +157,33 @@ int64_t sys_rwlock_destroy(ppu_context* ctx)
     if (rwlock_id == 0 || rwlock_id > SYS_RWLOCK_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
+    table_lock();
     sys_rwlock_info* r = &g_sys_rwlocks[rwlock_id - 1];
-    if (!r->active)
+    if (!r->active) {
+        table_unlock();
         return (int64_t)(int32_t)CELL_ESRCH;
+    }
 
-#ifndef _WIN32
+    /* lv2 refuses while a thread holds the lock. */
+    if (!try_write(r)) {
+        table_unlock();
+        return (int64_t)(int32_t)CELL_EBUSY;
+    }
+    r->active = 0;
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&r->srw);   /* an SRWLOCK needs no destruction */
+#else
+    pthread_rwlock_unlock(&r->rwl);
     pthread_rwlock_destroy(&r->rwl);
 #endif
-    /* Windows SRWLock doesn't need destruction */
-
-    r->active = 0;
+    table_unlock();
     return CELL_OK;
 }
 
 int64_t sys_rwlock_rlock(ppu_context* ctx)
 {
     uint32_t rwlock_id  = LV2_ARG_U32(ctx, 0);
-    /* uint64_t timeout = LV2_ARG_U64(ctx, 1); -- timeout not commonly used */
+    uint64_t timeout_us = LV2_ARG_U64(ctx, 1);     /* 0 = for ever */
 
     if (rwlock_id == 0 || rwlock_id > SYS_RWLOCK_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
@@ -120,11 +192,13 @@ int64_t sys_rwlock_rlock(ppu_context* ctx)
     if (!r->active)
         return (int64_t)(int32_t)CELL_ESRCH;
 
+    if (timeout_us && !timed_acquire(r, try_read, timeout_us))
+        return (int64_t)(int32_t)CELL_ETIMEDOUT;
 #ifdef _WIN32
-    AcquireSRWLockShared(&r->srw);
+    if (!timeout_us) AcquireSRWLockShared(&r->srw);
     InterlockedIncrement(&r->readers);
 #else
-    pthread_rwlock_rdlock(&r->rwl);
+    if (!timeout_us) pthread_rwlock_rdlock(&r->rwl);
 #endif
 
     return CELL_OK;
@@ -166,6 +240,9 @@ int64_t sys_rwlock_runlock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
 #ifdef _WIN32
+    /* Releasing an SRWLOCK nobody holds shared corrupts it. */
+    if (r->readers <= 0)
+        return (int64_t)(int32_t)CELL_EPERM;
     InterlockedDecrement(&r->readers);
     ReleaseSRWLockShared(&r->srw);
 #else
@@ -178,7 +255,7 @@ int64_t sys_rwlock_runlock(ppu_context* ctx)
 int64_t sys_rwlock_wlock(ppu_context* ctx)
 {
     uint32_t rwlock_id  = LV2_ARG_U32(ctx, 0);
-    /* uint64_t timeout = LV2_ARG_U64(ctx, 1); */
+    uint64_t timeout_us = LV2_ARG_U64(ctx, 1);     /* 0 = for ever */
 
     if (rwlock_id == 0 || rwlock_id > SYS_RWLOCK_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
@@ -192,7 +269,10 @@ int64_t sys_rwlock_wlock(ppu_context* ctx)
      * the (non-recursive) SRWLock. Real lv2 returns CELL_EDEADLK. */
     if (r->writer && r->writer_tid == ctx->thread_id)
         return (int64_t)(int32_t)CELL_EDEADLK;
-    AcquireSRWLockExclusive(&r->srw);
+    if (!timeout_us)
+        AcquireSRWLockExclusive(&r->srw);
+    else if (!timed_acquire(r, try_write, timeout_us))
+        return (int64_t)(int32_t)CELL_ETIMEDOUT;
     InterlockedExchange(&r->writer, 1);
     r->writer_tid = ctx->thread_id;
 #else
@@ -203,7 +283,10 @@ int64_t sys_rwlock_wlock(ppu_context* ctx)
      * the lock, as the Win32 branch does. */
     if (rwlock_writer(r) == ctx->thread_id)
         return (int64_t)(int32_t)CELL_EDEADLK;
-    pthread_rwlock_wrlock(&r->rwl);
+    if (!timeout_us)
+        pthread_rwlock_wrlock(&r->rwl);
+    else if (!timed_acquire(r, try_write, timeout_us))
+        return (int64_t)(int32_t)CELL_ETIMEDOUT;
     rwlock_set_writer(r, ctx->thread_id);
 #endif
 

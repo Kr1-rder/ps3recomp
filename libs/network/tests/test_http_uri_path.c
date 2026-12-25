@@ -52,7 +52,7 @@ static void request_line(int lfd, u16 port, u32 user_ea, char* line, size_t cap)
     vm_write32(URI + 24, 0);           /* reserved */
 
     if (cellHttpCreateClient((CellHttpClientId*)(uintptr_t)CLIENT) != CELL_OK) return;
-    CellHttpClientId client = *(CellHttpClientId*)(vm_base + CLIENT);   /* written host-endian */
+    CellHttpClientId client = vm_read32(CLIENT);
     if (cellHttpCreateTransaction((CellHttpTransId*)(uintptr_t)TRANS, client,
                                   (const char*)(uintptr_t)0x180, (const CellHttpUri*)(uintptr_t)URI) != CELL_OK)
         return;

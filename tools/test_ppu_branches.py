@@ -43,6 +43,16 @@ def main() -> int:
     assert "ctx->lr" in blrl, blrl
     assert "return;" not in blrl, f"blrl must not return -- link = call: {blrl}"
 
+    # b<cond>l to an address: a call as well. It was a bare goto, which left the
+    # function for good and kept the old LR.
+    beql = emit("beql", "cr7, 0x1800")
+    assert "func_00001800(ctx)" in beql and "ctx->lr = 0x00001004;" in beql, beql
+    assert "goto" not in beql and "return" not in beql, beql
+    assert "goto loc_00001800;" in emit("beq", "cr7, 0x1800")
+    # bcl to the next instruction only reads the PC: no call.
+    bcl = emit("bcl", "20, 31, 0x1004")
+    assert "ctx->lr = 0x00001004;" in bcl and "func_" not in bcl, bcl
+
     # b<cond>lrl: the conditional LR twin of b<cond>ctrl.
     assert "ps3_indirect_call" in bnelrl, bnelrl
     assert "ctx->lr" in bnelrl, bnelrl

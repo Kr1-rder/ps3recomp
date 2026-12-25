@@ -118,7 +118,6 @@ int64_t sys_mutex_create(ppu_context* ctx)
     /* Initialize host mutex */
 #ifdef _WIN32
     InitializeCriticalSection(&m->cs);
-    m->wait_handle = CreateEventA(NULL, FALSE, TRUE, NULL);
 #else
     {
         pthread_mutexattr_t mattr;
@@ -181,7 +180,6 @@ int64_t sys_mutex_destroy(ppu_context* ctx)
 
 #ifdef _WIN32
     DeleteCriticalSection(&m->cs);
-    if (m->wait_handle) CloseHandle(m->wait_handle);
 #else
     pthread_mutex_destroy(&m->mtx);
 #endif

@@ -7,13 +7,19 @@
 #include <time.h>
 
 uint8_t* vm_base;
-uint32_t ppu_vm_size = 0x10000;
+#define VM_BYTES 0x02000000u
+uint32_t ppu_vm_size = VM_BYTES;
 /* The few runtime services the thread proc and create call; nothing here replaces the code under test. */
 void ppu_resv_register(ppu_context* c) { (void)c; }
 int ps3_intr_is_handler(unsigned long long tid) { (void)tid; return 0; }
 int ps3_intr_wait(unsigned long long tid) { (void)tid; return 0; }
 
-static void guest_entry(ppu_context* ctx) { ctx->gpr[3] = 0; }   /* the thread body returns at once */
+static int s_guest_exits;          /* 1: the thread body ends in sys_ppu_thread_exit(77), as most guest threads do */
+static void guest_entry(ppu_context* ctx)   /* the thread body returns at once */
+{
+    if (s_guest_exits) { ctx->gpr[3] = 77; sys_ppu_thread_exit(ctx); fprintf(stderr, "FAIL: ran on past exit\n"); abort(); }
+    ctx->gpr[3] = 0;
+}
 
 static int g_fails;
 #define EXPECT_EQ(got, want) do { long long g_ = (got), w_ = (want); if (g_ != w_) { g_fails++; \
@@ -56,9 +62,9 @@ static void settle(void)
 
 int main(void)
 {
-    vm_base = calloc(1, 0x10000); assert(vm_base);
-    g_vm_stack_alloc.next_addr = 0x10000000u;   /* the guest stack region the threads bump-allocate from */
-    g_vm_stack_alloc.region_end = 0xA0000000u;
+    vm_base = calloc(1, VM_BYTES); assert(vm_base);
+    g_vm_stack_alloc.next_addr = 0x10000u;   /* the guest stack region the threads bump-allocate from */
+    g_vm_stack_alloc.region_end = VM_BYTES;   /* room for about 480 stacks: fewer than are started here */
     g_ppu_thread_entry_trampoline = guest_entry;
     ppu_thread_register_main();
 
@@ -128,6 +134,34 @@ int main(void)
         EXPECT_EQ(sys_ppu_thread_join(&ctx), 0);
         EXPECT_EQ(create(1, NULL), 0);
     }
+
+    for (int i = 1; i < PPU_THREAD_MAX; i++) {
+        ppu_context ctx; memset(&ctx, 0, sizeof(ctx));
+        ctx.gpr[3] = (uint64_t)i + 1;
+        EXPECT_EQ(sys_ppu_thread_join(&ctx), 0);
+    }
+    EXPECT_EQ(used_slots(), 0);
+
+    /* 5. A thread that ends in sys_ppu_thread_exit: the joiner gets its status, and join or detach right at the exit
+     *    leaves no slot behind (the exiting thread used to mark the slot again after it had been freed). */
+    s_guest_exits = 1;
+    for (int i = 0; i < 1000; i++) {
+        uint64_t tid = 0;
+        ppu_context ctx; memset(&ctx, 0, sizeof(ctx));
+        EXPECT_EQ(create(1, &tid), 0);
+        if (!tid) break;
+        ctx.gpr[3] = tid; ctx.gpr[4] = 0x300;
+        if (i & 1) {
+            for (int k = 0; k < (i & 0x3F0) * 40; k++) __asm__ __volatile__("");
+            EXPECT_EQ(sys_ppu_thread_detach(&ctx), 0);
+        } else {
+            EXPECT_EQ(sys_ppu_thread_join(&ctx), 0);
+            uint64_t be; memcpy(&be, vm_base + 0x300, 8);
+            EXPECT_EQ(__builtin_bswap64(be), 77);
+        }
+    }
+    for (int i = 0; i < 1000 && used_slots(); i++) { struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL); }
+    EXPECT_EQ(used_slots(), 0);
 
     free(vm_base);
     if (g_fails) { fprintf(stderr, "%d check(s) failed\n", g_fails); return 1; }

@@ -109,6 +109,16 @@ def run(*argv, env=None):
     return r
 
 
+# brsl $5, .+4; ai $5, $5, 8; bid $5: the SDK's "interrupts off, go on at the next instruction". The code after it is
+# reached by that jump alone, and the code's end lies past it.
+sys.path.insert(0, str(ROOT / "tools"))
+import lift_jobmods  # noqa: E402
+def bid(ra): return (0x1A8 << 21) | (0x20 << 14) | (ra << 7)
+C = module([BI_R0, brsl(0x34, 0x38, 5), ai(5, 5, 8), bid(5), il(3, 1), BI_R0, 0x12345678], tag=0x30)
+check(lift_jobmods.module_code_end(C, "c") == BASE + 0x48, "code after a jump to a constant is the module's code")
+D = module([BI_R0, brsl(0x34, 0x38, 5), ai(5, 6, 8), bid(5), il(3, 1), BI_R0, 0x12345678], tag=0x30)
+check(lift_jobmods.module_code_end(D, "d") == BASE + 0x40, "a computed jump is still not followed")
+
 env = {k: v for k, v in os.environ.items() if k != "LBP_JOBMOD_EXTRA_FUNCS"}
 with tempfile.TemporaryDirectory(prefix="lift-jobmods-verified-") as tmp:
     tmp = Path(tmp)
@@ -150,6 +160,15 @@ with tempfile.TemporaryDirectory(prefix="lift-jobmods-verified-") as tmp:
     check(all((tmp / "out2" / r).read_bytes() == (tmp / "out" / r).read_bytes() for r in rels),
           "--jobs 2 lifts the same files as one at a time")
     check(not list((tmp / "out2").glob("_tmp*.elf")), "--jobs 2 leaves no temporary ELF")
+    # A module that does not lift is run interpreted: said once more at the end, by name.
+    run_it = ("import sys; sys.argv[0] = 'lift_jobmods.py'; sys.path.insert(0, %r); import lift_jobmods as j; "
+              "real = j.lift_module; "
+              "j.lift_module = lambda raw, name, *a, **k: None if name == %r else real(raw, name, *a, **k); j.main()"
+              % (str(ROOT / "tools"), manifest[1]["name"]))
+    r = subprocess.run([sys.executable, "-c", run_it, "--engine-elf", str(tmp / "engine.elf"), "--out",
+                        str(tmp / "out3")], capture_output=True, text=True, env=env)
+    check(r.returncode == 0 and "WARNING: 1 module(s) did not lift" in r.stderr and manifest[1]["name"] in r.stderr,
+          "a module that does not lift is named at the end")
     for img, raw, end in ((200, A, A_CODE_END), (201, B, B_CODE_END)):
         arr = re.search(r"static const uint8_t code_%d\[(\d+)\] = \{([^}]*)\}" % img, reg)
         got = bytes(int(x, 16) for x in re.findall(r"0x([0-9A-F]{2})", arr.group(2))) if arr else b""

@@ -52,6 +52,7 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "ps3emu/ps3_settings.h"
 
 static int bad;
@@ -113,6 +114,19 @@ int main(int argc, char** argv)
     CHECK(ps3_settings_bool("display", "vsync", NULL, 1) == 1);
     CHECK(ps3_settings_set("display", "vsync", "off") == 0);
     CHECK(ps3_settings_save(NULL) == 0);
+
+    /* a save that cannot be written whole (its temporary file on a full disk) says so and leaves the old file */
+    CHECK(ps3_settings_load(out) == 0);
+    CHECK(ps3_settings_set("display", "vsync", "off") == 0);
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s.tmp", out);
+    if (!access("/dev/full", W_OK)) {
+        CHECK(symlink("/dev/full", tmp) == 0);
+        CHECK(ps3_settings_save(out) == -1);
+        CHECK(ps3_settings_load(out) == 0);
+        CHECK(ps3_settings_bool("display", "vsync", NULL, 0) == 1);
+    }
+    CHECK(access(tmp, F_OK) != 0);
 
     printf("bad=%d\n", bad);
     return bad;

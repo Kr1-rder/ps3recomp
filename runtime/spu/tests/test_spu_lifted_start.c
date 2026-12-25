@@ -1120,6 +1120,85 @@ static void test_overlay_source_prefilter(void)
     for (int t = 0; t < 3; ++t) free(ctx[t]);
 }
 
+/* A PPU fallback that stays on its host thread until it is released. */
+static volatile int g_hold, g_holding;
+static int32_t holding_fallback(uint32_t tid, uint32_t args, uint32_t size, void* user)
+{
+    (void)tid; (void)args; (void)size; (void)user;
+    __atomic_store_n(&g_holding, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&g_hold, __ATOMIC_SEQ_CST)) usleep(200);
+    return 5;
+}
+
+static void* make_groups(void* out)
+{
+    for (int i = 0; i < 6; i++) {
+        spu_group_t* g = spu_alloc_group();
+        ((uint32_t*)out)[i] = g ? g->id : 0;
+    }
+    return NULL;
+}
+
+/* The group table, the host threads' ends and the signal registers. */
+static void test_group_lifecycle(void)
+{
+    enum { HOLD_ENTRY = 0x7F0 };
+    /* Slots: no two creators get the same one. */
+    uint32_t ids[2][6];
+    pthread_t th[2];
+    for (int i = 0; i < 2; i++) pthread_create(&th[i], NULL, make_groups, ids[i]);
+    for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
+    for (int i = 0; i < 12; i++) {
+        const uint32_t id = ids[i / 6][i % 6];
+        CHECK(id != 0);
+        for (int j = 0; j < i; j++) CHECK(id != ids[j / 6][j % 6]);
+        CHECK(call(sys_spu_thread_group_destroy_handler, id, 0, 0, 0, 0, 0) == 0);
+    }
+
+    CHECK(call(sys_spu_thread_group_create_handler, OUT_EA, 1, 250, 0, 0, 0) == 0);
+    const uint32_t gid = rd_be32(OUT_EA);
+    CHECK(call(sys_spu_thread_initialize_handler, OUT_EA, gid, 0, IMG_EA, 0, ARGS0_EA) == 0);
+    spu_thread_t* t = spu_find_thread(rd_be32(OUT_EA));
+    t->entry_point = HOLD_ENTRY;
+    CHECK(spu_register_ppu_fallback(HOLD_ENTRY, holding_fallback, NULL) == 0);
+
+    /* Started, and refused a second time while the first run is still going. */
+    g_hold = 1;
+    CHECK(call(sys_spu_thread_group_start_handler, gid, 0, 0, 0, 0, 0) == 0);
+    while (!__atomic_load_n(&g_holding, __ATOMIC_SEQ_CST)) usleep(200);
+    CHECK(call(sys_spu_thread_group_start_handler, gid, 0, 0, 0, 0, 0) != 0);
+    CHECK(t->running && t->has_thread);
+
+    /* A thread that ended before the join is still reaped by it, and the group starts again. */
+    g_hold = 0;
+    for (int i = 0; i < 5000 && *(volatile int*)&t->running; i++) usleep(200);
+    CHECK(!t->running);
+    CHECK(call(sys_spu_thread_group_join_handler, gid, OUT_EA, OUT_EA + 4, 0, 0, 0) == 0);
+    CHECK(!t->has_thread);
+    CHECK(call(sys_spu_thread_group_start_handler, gid, 0, 0, 0, 0, 0) == 0);
+    CHECK(call(sys_spu_thread_group_join_handler, gid, OUT_EA, OUT_EA + 4, 0, 0, 0) == 0);
+
+    /* Local store offsets that wrap a 32-bit sum are refused. */
+    CHECK(call(sys_spu_thread_write_ls_handler, t->tid, 0xFFFFFFFCu, 0, 4, 0, 0) != 0);
+    CHECK(call(sys_spu_thread_read_ls_handler, t->tid, 0xFFFFFFFCu, OUT_EA, 4, 0, 0) != 0);
+    CHECK(call(sys_spu_thread_write_ls_handler, t->tid, SPU_LS_SIZE - 4, 0, 4, 0, 0) == 0);
+
+    CHECK(call(sys_spu_thread_group_destroy_handler, gid, 0, 0, 0, 0, 0) == 0);
+    CHECK(!spu_find_group(gid));
+
+    /* A signal register holds one word: overwrite mode replaces it, OR mode adds to it. */
+    static spu_channel ch;
+    spu_signal_write(&ch, 1, 0);
+    spu_signal_write(&ch, 2, 0);
+    CHECK(ch.count == 1 && spu_channel_read(&ch) == 2);
+    spu_signal_write(&ch, 1, 1);
+    spu_signal_write(&ch, 4, 1);
+    CHECK(ch.count == 1 && spu_channel_read(&ch) == 5);
+    CHECK(ch.count == 0);
+    spu_signal_write(&ch, 8, 1);
+    CHECK(spu_channel_read(&ch) == 8);
+}
+
 int main(void)
 {
     printf("SPU lifted thread-group start\n");
@@ -1268,6 +1347,8 @@ int main(void)
 
     /* An image with no lifted code must still take the old path. */
     CHECK(!spu_lifted_thread_available(IMG_ENTRY + 4));
+
+    test_group_lifecycle();
 
     /* The registry is sized for a whole game's SPU workload. Last, so its
      * filler registrations cannot affect the lookups above. */

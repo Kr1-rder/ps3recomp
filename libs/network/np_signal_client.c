@@ -169,6 +169,10 @@ static int fill(npsig_client* c)
         c->dead = 1;
         return -1;
     }
+    if (!frame_len(c)) {            /* a frame longer than the buffer never completes: nothing after it can be read */
+        c->dead = 1;
+        return -1;
+    }
     return 0;
 }
 

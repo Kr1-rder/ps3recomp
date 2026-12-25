@@ -73,6 +73,7 @@ typedef struct {
     int first;               /* the index it had when the menu first read it */
     char first_raw[64];
     int dirty;               /* changed since the file was last written */
+    int action;              /* ps3_menu_action */
 } Item;
 
 static volatile char s_lock;
@@ -95,6 +96,8 @@ static int s_prev_dx, s_prev_dy; /* the stick's side in the last report: -1, 0, 
 static int s_way;                /* what the pad holds: -1 up, 1 down, 0 neither, or held as the menu opened */
 static unsigned long long s_again;   /* when it moves the next row */
 static void (*s_escape)(void);
+static const PS3MenuGroup* s_group;
+static int s_ngroup;
 
 void ps3_menu_drawn(void) { s_drawn = 1; }
 void ps3_menu_set_escape(void (*escape)(void)) { s_escape = escape; }
@@ -445,13 +448,46 @@ int ps3_menu_add(const char* section, const char* key, const char* label, const 
     return at;
 }
 
-/* The items in the order shown: the live ones, then the rest, each as added. Under the lock. */
-static int order(int* out)
+void ps3_menu_action(int item)
+{
+    lock();
+    if (item >= 0 && item < s_n) s_it[item].action = 1;
+    unlock();
+}
+
+void ps3_menu_groups(const PS3MenuGroup* groups, int n)
+{
+    lock();
+    s_group = n > 0 ? groups : NULL;
+    s_ngroup = !s_group ? 0 : n < PS3_MENU_MAX_GROUPS ? n : PS3_MENU_MAX_GROUPS;
+    unlock();
+}
+
+/* it is the setting that "section.key" names. */
+static int named(const Item* it, const char* name)
+{
+    const char* dot = strchr(name, '.');
+    return dot && ieq_n(name, (size_t)(dot - name), it->section) && ps3_settings_ieq(dot + 1, it->key);
+}
+
+/* The items in the order shown, and each one's heading in grp: by the port's groups, else the live ones (0), then the
+ * rest (1), each as added. Under the lock. */
+static int order(int* out, int* grp)
 {
     int k = 0;
+    if (s_group) {
+        char placed[PS3_MENU_MAX_ITEMS] = { 0 };
+        for (int g = 0; g < s_ngroup; g++)
+            for (const char* const* w = s_group[g].items; *w; w++)
+                for (int i = 0; i < s_n; i++)
+                    if (!placed[i] && named(&s_it[i], *w)) { placed[i] = 1; grp[k] = g; out[k++] = i; }
+        for (int i = 0; i < s_n; i++)
+            if (!placed[i]) { grp[k] = s_ngroup; out[k++] = i; }
+        return k;
+    }
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < s_n; i++)
-            if ((s_it[i].apply != NULL) == (pass == 0)) out[k++] = i;
+            if ((s_it[i].apply != NULL) == (pass == 0)) { grp[k] = pass; out[k++] = i; }
     return k;
 }
 
@@ -460,20 +496,21 @@ int ps3_menu_view(PS3MenuView* v)
     memset(v, 0, sizeof *v);
     lock();
     if (!s_open) { unlock(); return 0; }
-    int ord[PS3_MENU_MAX_ITEMS];
-    const int k = order(ord);
+    int ord[PS3_MENU_MAX_ITEMS], grp[PS3_MENU_MAX_ITEMS];
+    const int k = order(ord, grp);
     snprintf(v->title, sizeof v->title, "Settings");
     v->cursor = -1;
     int last = -1;
     for (int j = 0; j < k && v->nrows < PS3_MENU_ROWS; j++) {
         const Item* it = &s_it[ord[j]];
         const int live = it->apply != NULL;
-        if (live != last) {   /* a heading before each kind */
+        if (grp[j] != last) {   /* a heading before each kind, or group */
             PS3MenuRow* h = &v->row[v->nrows++];
-            snprintf(h->label, sizeof h->label, "%s", live ? "Applies now" : "Applies on next start");
+            snprintf(h->label, sizeof h->label, "%s", !s_group ? (live ? "Applies now" : "Applies on next start")
+                                                      : grp[j] < s_ngroup ? s_group[grp[j]].name : "Other");
             h->heading = 1;
             h->live = live;
-            last = live;
+            last = grp[j];
             if (v->nrows >= PS3_MENU_ROWS) break;
         }
         PS3MenuRow* r = &v->row[v->nrows];
@@ -484,12 +521,15 @@ int ps3_menu_view(PS3MenuView* v)
         r->changed = it->cur != it->first || (it->cur < 0 && strcmp(it->raw, it->first_raw));
         if (j == s_cursor) {
             v->cursor = v->nrows;
-            snprintf(v->note, sizeof v->note, "%s", live ? "Changes as you choose it."
+            snprintf(v->note, sizeof v->note, "%s", it->action ? "Asks once more before it does it."
+                                                         : live ? "Changes as you choose it."
                                                          : "Saved now; the game uses it from its next start.");
         }
         v->nrows++;
     }
-    snprintf(v->hint, sizeof v->hint, "Up/Down choose    Left/Right change    Enter or Esc close");
+    snprintf(v->hint, sizeof v->hint, "%s",
+             s_group ? "Up, Down: choose     Left, Right: change     Enter or Esc: close"
+                     : "Up/Down choose    Left/Right change    Enter or Esc close");
     unlock();
     return 1;
 }
@@ -525,10 +565,23 @@ void ps3_menu_close(void)
     save_changes();
 }
 
+/* The item under the cursor is an action. */
+static int on_action(void)
+{
+    lock();
+    int ord[PS3_MENU_MAX_ITEMS], grp[PS3_MENU_MAX_ITEMS];
+    const int k = order(ord, grp);
+    const int yes = s_cursor >= 0 && s_cursor < k && s_it[ord[s_cursor]].action;
+    unlock();
+    return yes;
+}
+
 static void menu_move(int dir, int held)
 {
     lock();
     if (s_n > 0 && !(held && (s_cursor + dir < 0 || s_cursor + dir >= s_n))) {   /* held, it stops at the ends */
+        for (int i = 0; i < s_n; i++)
+            if (s_it[i].action) s_it[i].cur = 0;   /* one half asked for is not any more */
         s_cursor = (s_cursor + dir + s_n) % s_n;
         s_rev++;
     }
@@ -540,12 +593,12 @@ static void menu_change(int dir)
     PS3MenuApply apply = NULL;
     const char* value = NULL;
     lock();
-    int ord[PS3_MENU_MAX_ITEMS];
-    const int k = order(ord);
+    int ord[PS3_MENU_MAX_ITEMS], grp[PS3_MENU_MAX_ITEMS];
+    const int k = order(ord, grp);
     if (s_cursor >= 0 && s_cursor < k) {
         Item* it = &s_it[ord[s_cursor]];
         it->cur = ps3_menu_cycle(it->cur, it->n, dir);
-        it->dirty = 1;
+        it->dirty = !it->action;
         s_rev++;
         apply = it->apply;
         value = it->values[it->cur];
@@ -592,6 +645,7 @@ int ps3_menu_key(int vk, int repeat)
         if (!repeat) menu_open();
         return 1;
     }
+    if (repeat && (vk == VK_LEFT_ || vk == VK_RIGHT_ || vk == VK_SPACE_) && on_action()) return 1;
     switch (vk) {
     case VK_UP_:    menu_move(-1, repeat); break;
     case VK_DOWN_:  menu_move(1, repeat); break;
@@ -599,6 +653,11 @@ int ps3_menu_key(int vk, int repeat)
     case VK_RIGHT_:
     case VK_SPACE_: menu_change(1); break;
     case VK_RETURN_:
+        if (on_action()) {
+            if (!repeat) menu_change(1);
+            break;
+        }   /* else it closes the menu */
+        /* fall through */
     case VK_ESCAPE_:
     case VK_BACK_:
         if (!repeat) { s_swallow_vk = vk; ps3_menu_close(); }
@@ -608,6 +667,11 @@ int ps3_menu_key(int vk, int repeat)
         break;   /* anything else: nothing, and not the game's or the window's either */
     }
     return 1;
+}
+
+static int circle_confirms(void)   /* input.enter_button, as for the system's questions */
+{
+    return ps3_settings_ieq(ps3_settings_str("input", "enter_button", NULL, "cross"), "circle");
 }
 
 void ps3_menu_pad(uint32_t b, int lx, int ly)
@@ -644,6 +708,7 @@ void ps3_menu_pad(uint32_t b, int lx, int ly)
     if (way) menu_move(way, 0);
     else if ((press & BTN_LEFT) || mx < 0) menu_change(-1);
     else if ((press & BTN_RIGHT) || mx > 0) menu_change(1);
+    else if ((press & (circle_confirms() ? BTN_CIRCLE : BTN_CROSS)) && on_action()) menu_change(1);
     else if (press & (BTN_CROSS | BTN_CIRCLE | BTN_START)) ps3_menu_close();
     else if (again) menu_move(again, 1);
 }

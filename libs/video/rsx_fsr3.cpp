@@ -56,8 +56,6 @@ static ID3D12Resource* s_motion;    /* R16G16_FLOAT, in UV units, from a pixel t
 static ID3D12RootSignature* s_in_root;
 static ID3D12PipelineState* s_in_pso;
 static ID3D12DescriptorHeap* s_in_heap;
-static ID3D12Resource* s_in_src;    /* what the heap's SRVs show */
-static ID3D12Resource* s_in_obj;
 static ID3D12Device* s_dev;
 
 /* The camera, from the matrix a scene draws with. */
@@ -368,20 +366,18 @@ static void fsr3_barrier(ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_STATES fr
 static void fsr3_inputs(ID3D12GraphicsCommandList* cl, ID3D12Resource* depth, ID3D12Resource* objects,
                         const double reproject[4][4], float z_scale, float z_offset)
 {
-    if (depth != s_in_src) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-        v.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        v.Texture2D.MipLevels = 1;
-        s_dev->CreateShaderResourceView(depth, &v, s_in_heap->GetCPUDescriptorHandleForHeapStart());
-        s_in_src = depth;
-    }
-    if (objects && objects != s_in_obj) {
+    /* Made every frame: a surface made again can get the address of the one it replaced, and a view kept by that address
+     * showed the released one. */
+    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+    v.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.Texture2D.MipLevels = 1;
+    s_dev->CreateShaderResourceView(depth, &v, s_in_heap->GetCPUDescriptorHandleForHeapStart());
+    if (objects) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = s_in_heap->GetCPUDescriptorHandleForHeapStart();
         h.ptr += s_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         s_dev->CreateShaderResourceView(objects, nullptr, h);
-        s_in_obj = objects;
     }
     float c[24] = {};
     for (int r = 0; r < 4; r++)

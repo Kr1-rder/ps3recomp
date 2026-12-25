@@ -86,6 +86,7 @@ typedef struct {
     int           listening;
     volatile long aborts;   /* sys_net_abort_socket calls: a wait that sees it change ends */
     volatile long waiting;  /* calls waiting on it now */
+    uint64_t      rcv_timeout_ms;   /* SO_RCVTIMEO, 0 = none: the waits here poll, so the host's never runs out */
 } net_socket_slot;
 
 static net_socket_slot s_sockets[SYS_NET_MAX_SOCKETS];
@@ -182,6 +183,7 @@ static int alloc_slot(host_socket_t fd)
             s_sockets[i].stream = 0;
             s_sockets[i].vport = 0;
             s_sockets[i].listening = 0;
+            s_sockets[i].rcv_timeout_ms = 0;
             return i;
         }
     return -1;
@@ -431,13 +433,27 @@ int32_t sys_net_abort_socket(int32_t s, int32_t flags)
     return 0;
 }
 
+#define SYS_NET_WAIT_TIMEDOUT 2
+static uint64_t wait_now_ms(void)
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
 /* A blocking call's wait for its socket, in pieces of 50 ms so sys_net_abort_socket can end it: 1 when it did
- * (the call fails with EINTR), 0 when the socket is ready, has an error, or the call is not to wait at all. */
+ * (the call fails with EINTR), 0 when the socket is ready, has an error, or the call is not to wait at all,
+ * SYS_NET_WAIT_TIMEDOUT once the socket's SO_RCVTIMEO is up with nothing to read. */
 static int wait_abortable(int32_t s, int32_t flags, short ev)
 {
     if ((flags & SYS_NET_MSG_DONTWAIT) || s_sockets[s].nonblocking) return 0;
     const long aborts = s_sockets[s].aborts;
     int r = 0;
+    const uint64_t limit = (ev & POLLIN) ? s_sockets[s].rcv_timeout_ms : 0, since = limit ? wait_now_ms() : 0;
 #ifdef _WIN32
     InterlockedIncrement(&s_sockets[s].waiting);
 #else
@@ -449,12 +465,18 @@ static int wait_abortable(int32_t s, int32_t flags, short ev)
         p.fd = s_sockets[s].host_fd;
         p.events = ev;
         p.revents = 0;
-        const int ready = host_poll(&p, 1, 50);
+        int slice = 50;
+        if (limit) {
+            const uint64_t gone = wait_now_ms() - since;
+            slice = gone >= limit ? 0 : limit - gone < 50 ? (int)(limit - gone) : 50;
+        }
+        const int ready = host_poll(&p, 1, slice);
         if (!valid_socket(s)) break;             /* closed meanwhile: the call itself says so */
         /* The abort first, even with a packet in: the peer's next one came in the same 50 ms, the read took it, and
          * the reader went back to wait with the abort gone (#72). lv2 ends the wait either way. */
         if (s_sockets[s].aborts != aborts) { r = 1; break; }
         if (ready != 0) break;
+        if (limit && wait_now_ms() - since >= limit) { r = SYS_NET_WAIT_TIMEDOUT; break; }
     }
 #ifdef _WIN32
     InterlockedDecrement(&s_sockets[s].waiting);
@@ -568,7 +590,8 @@ int32_t sys_net_bnet_accept(int32_t s, sys_net_sockaddr* addr, uint32_t* addrlen
         if (fd != HOST_INVALID_SOCKET) set_nonblocking(fd, s_sockets[s].nonblocking);
     }
     if (fd == HOST_INVALID_SOCKET) {
-        if (wait_abortable(s, 0, POLLIN)) return fail(SYS_NET_EINTR);
+        const int w = wait_abortable(s, 0, POLLIN);
+        if (w) return fail(w == SYS_NET_WAIT_TIMEDOUT ? SYS_NET_EWOULDBLOCK : SYS_NET_EINTR);
         fd = accept(s_sockets[s].host_fd, (struct sockaddr*)&a, &len);
         if (fd == HOST_INVALID_SOCKET) return host_fail();
         set_nonblocking(fd, s_sockets[s].nonblocking);   /* Winsock does this itself, POSIX accept does not */
@@ -724,7 +747,8 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 {
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
-    if (wait_abortable(s, flags, POLLIN)) return fail(SYS_NET_EINTR);
+    const int w = wait_abortable(s, flags, POLLIN);
+    if (w) return fail(w == SYS_NET_WAIT_TIMEDOUT ? SYS_NET_EWOULDBLOCK : SYS_NET_EINTR);
     int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
     if (net_trace() && n != HOST_SOCKET_ERROR) trace("recv", s, n, NULL);
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
@@ -742,7 +766,8 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
      * the title only ever sees its own traffic. */
     do {
         if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
-        if (wait_abortable(s, flags, POLLIN)) return fail(SYS_NET_EINTR);
+        const int w = wait_abortable(s, flags, POLLIN);
+        if (w) return fail(w == SYS_NET_WAIT_TIMEDOUT ? SYS_NET_EWOULDBLOCK : SYS_NET_EINTR);
         memset(&a, 0, sizeof(a));
         alen = sizeof(a);
         n = recvfrom(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len,
@@ -769,10 +794,15 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
  * -----------------------------------------------------------------------*/
 
 /* Timeouts arrive as a PS3 timeval {s64 sec, s64 usec}. */
+static uint64_t timeout_us(uint32_t val_ea, uint32_t len)
+{
+    if (!val_ea) return 0;
+    return (len >= 16) ? vm_read64(val_ea) * 1000000ull + vm_read64(val_ea + 8)
+                       : (uint64_t)vm_read32(val_ea) * 1000ull;
+}
 static int set_timeout(host_socket_t fd, int name, uint32_t val_ea, uint32_t len)
 {
-    uint64_t us = (len >= 16) ? vm_read64(val_ea) * 1000000ull + vm_read64(val_ea + 8)
-                              : (uint64_t)vm_read32(val_ea) * 1000ull;
+    uint64_t us = timeout_us(val_ea, len);
 #ifdef _WIN32
     DWORD ms = (DWORD)(us / 1000);
     return setsockopt(fd, SOL_SOCKET, name, (const char*)&ms, sizeof(ms));
@@ -809,7 +839,9 @@ int32_t sys_net_bnet_setsockopt(int32_t s, int32_t level, int32_t optname,
             case SYS_NET_SO_RCVBUF:
                 ret = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char*)&val, sizeof(val)); break;
             case SYS_NET_SO_SNDTIMEO: ret = set_timeout(fd, SO_SNDTIMEO, v_ea, optlen); break;
-            case SYS_NET_SO_RCVTIMEO: ret = set_timeout(fd, SO_RCVTIMEO, v_ea, optlen); break;
+            case SYS_NET_SO_RCVTIMEO:
+                s_sockets[s].rcv_timeout_ms = (timeout_us(v_ea, optlen) + 999) / 1000;
+                ret = set_timeout(fd, SO_RCVTIMEO, v_ea, optlen); break;
             case SYS_NET_SO_LINGER: {
                 struct linger l;
                 l.l_onoff  = (unsigned short)vm_read32(v_ea);
