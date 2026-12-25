@@ -626,17 +626,19 @@ static void pad_kb_beside(PadHostState* hs, const PadHostState* kb)
 #define PAD_EMPTY_RECHECK_MS 1000
 
 /* input.deadzone: the share of a stick's travel read as centred, 0 to 0.9;
- * XInput's recommended 7849 of 32767 (0.24) by default. Read once. */
-static short pad_deadzone(void)
+ * XInput's recommended 7849 of 32767 (0.24) by default. input.deadzone_left
+ * and input.deadzone_right, where they are set, are one stick's own. Read once. */
+static short pad_deadzone(int right)
 {
-    static int dz = -1;
-    if (dz < 0) {
+    static int dz[2] = { -1, -1 };
+    if (dz[right] < 0) {
         double f = ps3_settings_num("input", "deadzone", NULL, PAD_STICK_DEADZONE / 32767.0);
+        f = ps3_settings_num("input", right ? "deadzone_right" : "deadzone_left", NULL, f);
         if (f < 0.0) f = 0.0;
         if (f > 0.9) f = 0.9;
-        dz = (int)(f * 32767.0 + 0.5);
+        dz[right] = (int)(f * 32767.0 + 0.5);
     }
-    return (short)dz;
+    return (short)dz[right];
 }
 static unsigned long long s_pad_empty_until[PAD_MAX_HOST_PORTS];
 
@@ -711,21 +713,21 @@ static void pad_fill(PadHostState* hs, u16 btns, short lx, short ly, short rx, s
      * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
      * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
      * (via sagemono, PR #42) */
-    const short dz = pad_deadzone();
+    const short dl = pad_deadzone(0), dr = pad_deadzone(1);
     const float full = pad_stick_full();
     if (full < 1.0f) {
         u8 vx, vy;
-        pad_xinput_stick(lx, ly, dz, full, &vx, &vy);
+        pad_xinput_stick(lx, ly, dl, full, &vx, &vy);
         hs->analog_lx = vx;
         hs->analog_ly = (u8)(256 - vy);
-        pad_xinput_stick(rx, ry, dz, full, &vx, &vy);
+        pad_xinput_stick(rx, ry, dr, full, &vx, &vy);
         hs->analog_rx = vx;
         hs->analog_ry = (u8)(256 - vy);
     } else {
-        hs->analog_lx = pad_xinput_stick_to_u8(lx, dz);
-        hs->analog_ly = (u8)(256 - pad_xinput_stick_to_u8(ly, dz));
-        hs->analog_rx = pad_xinput_stick_to_u8(rx, dz);
-        hs->analog_ry = (u8)(256 - pad_xinput_stick_to_u8(ry, dz));
+        hs->analog_lx = pad_xinput_stick_to_u8(lx, dl);
+        hs->analog_ly = (u8)(256 - pad_xinput_stick_to_u8(ly, dl));
+        hs->analog_rx = pad_xinput_stick_to_u8(rx, dr);
+        hs->analog_ry = (u8)(256 - pad_xinput_stick_to_u8(ry, dr));
     }
 
     /* Triggers */
@@ -1135,6 +1137,7 @@ int ps3_pad_host_describe(const char* api_name, char* out, size_t n)
 static int s_look_slot = -1;                 /* the XInput slot it reads, or -1 */
 #if PAD_SDL3
 static SDL_Gamepad* s_look_pad;              /* or the controller it has open in SDL3 */
+static SDL_JoystickID s_look_id;             /* and which that is */
 #endif
 static void pad_look_drop(void)
 {
@@ -1198,7 +1201,7 @@ int ps3_pad_host_read(const char* api_name, PS3PadHost* out)
             pad_step("SDL_GetGamepads");
             SDL_JoystickID* ids = p_SDL_GetGamepads(&n);
             for (int k = 0; ids && k < n && !s_look_pad; k++)
-                if (api != PAD_API_AUTO || !pad_sdl_is_xinput(ids[k])) s_look_pad = p_SDL_OpenGamepad(ids[k]);
+                if (api != PAD_API_AUTO || !pad_sdl_is_xinput(ids[k])) s_look_pad = p_SDL_OpenGamepad(s_look_id = ids[k]);
             if (ids) p_SDL_free(ids);
             if (s_look_pad) got = 2;
         }
@@ -1227,6 +1230,64 @@ int ps3_pad_host_read(const char* api_name, PS3PadHost* out)
     if (out->r2 > PAD_TRIGGER_THRESHOLD) out->buttons |= CELL_PAD_CTRL_R2;
     pad_unlock();
     return got != 0;
+}
+
+/* The controllers ps3_pad_host_read can read, in the game's order, up to max; *reading: the place of the one it reads, or
+ * -1. An id is an XInput slot, or PAD_MAX_HOST_PORTS plus SDL3's own number. */
+int ps3_pad_host_list(const char* api_name, PS3PadHostName* out, int max, int* reading)
+{
+    int count = 0;
+    *reading = -1;
+    pad_lock();
+    pad_step("loading XInput");
+    pad_xinput_load();
+#if PAD_SDL3
+    const int api = !api_name ? pad_api_read() : ps3_settings_ieq(api_name, "xinput") ? PAD_API_XINPUT
+                  : ps3_settings_ieq(api_name, "sdl3") ? PAD_API_SDL3 : PAD_API_AUTO;
+    const int xinput = api != PAD_API_SDL3;
+#else
+    const int xinput = 1;
+    (void)api_name;
+#endif
+    pad_step("XInputGetState");
+    for (int i = 0; i < PAD_MAX_HOST_PORTS && xinput && p_xi_get_state && count < max; i++) {
+        XINPUT_STATE st;
+        if (p_xi_get_state((DWORD)i, &st) != ERROR_SUCCESS) continue;
+        if (i == s_look_slot) *reading = count;
+        out[count].id = i;
+        snprintf(out[count++].name, sizeof out->name, "XInput controller %d", i + 1);
+    }
+#if PAD_SDL3
+    if (api != PAD_API_XINPUT && pad_sdl_load()) {
+        int n = 0;
+        pad_step("SDL_UpdateGamepads");
+        p_SDL_UpdateGamepads();
+        pad_step("SDL_GetGamepads");
+        SDL_JoystickID* ids = p_SDL_GetGamepads(&n);
+        for (int k = 0; ids && k < n && count < max; k++) {
+            if (api == PAD_API_AUTO && pad_sdl_is_xinput(ids[k])) continue;
+            const char* name = p_SDL_GetGamepadNameForID(ids[k]);
+            if (s_look_pad && ids[k] == s_look_id) *reading = count;
+            out[count].id = PAD_MAX_HOST_PORTS + (int)ids[k];
+            snprintf(out[count++].name, sizeof out->name, "%s", name ? name : "Controller");
+        }
+        if (ids) p_SDL_free(ids);
+    }
+#endif
+    pad_unlock();
+    return count;
+}
+/* Reads that one from now on, by its id. When it is gone, the first again. */
+void ps3_pad_host_pick(int id)
+{
+    pad_lock();
+    pad_look_drop();
+    if (id >= 0 && id < PAD_MAX_HOST_PORTS) s_look_slot = id;
+#if PAD_SDL3
+    else if (id >= PAD_MAX_HOST_PORTS && pad_sdl_load())
+        s_look_pad = p_SDL_OpenGamepad(s_look_id = (SDL_JoystickID)(id - PAD_MAX_HOST_PORTS));
+#endif
+    pad_unlock();
 }
 
 /* The motors of the controller ps3_pad_host_read reads: low, high 0..65535; 0, 0 stops them. 0: there is none. */
