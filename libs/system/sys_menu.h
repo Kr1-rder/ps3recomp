@@ -5,8 +5,8 @@
  * over the game, as the PS3's in-game XMB opens over a title. While it is up the title's pad reads come back with
  * nothing pressed (cellPad asks ps3_menu_active), so neither the keyboard nor a controller reaches the game, and the
  * title keeps running behind it. Up and Down pick a setting, Left and Right change it, Enter, Esc or the key again
- * close it; on a controller the D-pad and the confirm and back buttons do the same once it is open. Up and Down held,
- * on the D-pad or the left stick, go on through the list.
+ * close it; on a controller the D-pad and the confirm and back buttons do the same once it is open. Up or Down held
+ * goes on through the list and stops at its end; Left and Right change once a press on a controller.
  *
  * Two kinds of setting:
  *   live         the renderer can change it while the game runs: it registers an apply callback, called with the
@@ -105,6 +105,10 @@ int ps3_menu_view(PS3MenuView* out);
 int ps3_menu_key(int vk, int repeat);
 /* cellPad: port 0's report while ps3_menu_active, buttons packed (DIGITAL2 << 8) | DIGITAL1, the left stick 0..255. */
 void ps3_menu_pad(uint32_t buttons, int lx, int ly);
+/* The port's own use of Esc while the menu is closed, or NULL (the default): then Esc is the window's. Called once a
+ * press, on the window's thread, so it must not wait there. The Esc that closed the menu or a question is not a press. */
+#define PS3_MENU_HAS_ESCAPE 1
+void ps3_menu_set_escape(void (*escape)(void));
 /* Close it (its changes saved), e.g. for a system question that needs the screen. */
 void ps3_menu_close(void);
 

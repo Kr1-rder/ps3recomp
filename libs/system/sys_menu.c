@@ -54,8 +54,8 @@ static int replace_file(const char* from, const char* to) { return rename(from, 
 #define VK_RIGHT_  0x27
 #define VK_DOWN_   0x28
 
-#define REPEAT_AFTER_MS 400   /* up or down held on a controller: the first step on, */
-#define REPEAT_EVERY_MS 80    /* and each after it */
+#define REPEAT_AFTER_MS 350   /* up or down held on the pad goes on after this, */
+#define REPEAT_EACH_MS  90    /* a row each */
 #define HOLD_MAX_MS 1500   /* what was held as the menu closed goes back to the title by then, let go or not */
 
 typedef struct {
@@ -93,12 +93,14 @@ static int s_hotkey;
 static int s_swallow_vk;         /* the key that closed the menu: its auto-repeat is still the menu's */
 static uint32_t s_prev;          /* the last report's buttons; all ones before the first */
 static int s_prev_dx, s_prev_dy; /* the stick's side in the last report: -1, 0, 1 */
-static int s_rep;                /* up (-1) or down (1) pressed since it opened and still held, else 0 */
-static unsigned long long s_rep_at;   /* when it moves on by itself */
+static int s_way;                /* what the pad holds: -1 up, 1 down, 0 neither, or held as the menu opened */
+static unsigned long long s_again;   /* when it moves the next row */
+static void (*s_escape)(void);
 static const PS3MenuGroup* s_group;
 static int s_ngroup;
 
 void ps3_menu_drawn(void) { s_drawn = 1; }
+void ps3_menu_set_escape(void (*escape)(void)) { s_escape = escape; }
 void ps3_menu_set_hotkey(int vk) { s_hotkey = vk > 0 && vk < 256 ? vk : 0; }
 
 int ps3_menu_active(void)
@@ -539,7 +541,7 @@ static void menu_open(void)
     if (s_cursor >= s_n) s_cursor = 0;
     s_prev = 0xFFFFFFFFu;
     s_prev_dx = s_prev_dy = 0;
-    s_rep = 0;
+    s_way = 0;
     s_hold = 0;
     s_rev++;
     __atomic_store_n(&s_open, 1, __ATOMIC_RELEASE);
@@ -574,10 +576,10 @@ static int on_action(void)
     return yes;
 }
 
-static void menu_move(int dir)
+static void menu_move(int dir, int held)
 {
     lock();
-    if (s_n > 0) {
+    if (s_n > 0 && !(held && (s_cursor + dir < 0 || s_cursor + dir >= s_n))) {   /* held, it stops at the ends */
         for (int i = 0; i < s_n; i++)
             if (s_it[i].action) s_it[i].cur = 0;   /* one half asked for is not any more */
         s_cursor = (s_cursor + dir + s_n) % s_n;
@@ -631,6 +633,10 @@ int ps3_menu_set(const char* section, const char* key, const char* value)
 
 int ps3_menu_key(int vk, int repeat)
 {
+    if (vk == VK_ESCAPE_ && s_escape && !__atomic_load_n(&s_open, __ATOMIC_ACQUIRE)) {
+        if (!repeat) s_escape();
+        return 1;
+    }
     if (!s_drawn || !s_hotkey || vk <= 0) return 0;
     if (!__atomic_load_n(&s_open, __ATOMIC_ACQUIRE)) {
         if (repeat && vk == s_swallow_vk) return 1;   /* still the key that closed it, held */
@@ -641,8 +647,8 @@ int ps3_menu_key(int vk, int repeat)
     }
     if (repeat && (vk == VK_LEFT_ || vk == VK_RIGHT_ || vk == VK_SPACE_) && on_action()) return 1;
     switch (vk) {
-    case VK_UP_:    menu_move(-1); break;
-    case VK_DOWN_:  menu_move(1); break;
+    case VK_UP_:    menu_move(-1, repeat); break;
+    case VK_DOWN_:  menu_move(1, repeat); break;
     case VK_LEFT_:  menu_change(-1); break;
     case VK_RIGHT_:
     case VK_SPACE_: menu_change(1); break;
@@ -687,23 +693,22 @@ void ps3_menu_pad(uint32_t b, int lx, int ly)
     s_prev = b;
     s_prev_dx = dx;
     s_prev_dy = dy;
-    /* up or down held goes on by itself; let go, or both at once, it stops */
-    const int held = (((b & BTN_DOWN) || dy > 0) ? 1 : 0) - (((b & BTN_UP) || dy < 0) ? 1 : 0);
-    const unsigned long long now = now_ms();
-    int step = (press & BTN_UP) || my < 0 ? -1 : (press & BTN_DOWN) || my > 0 ? 1 : 0;
-    if (step) {
-        s_rep = step;
-        s_rep_at = now + REPEAT_AFTER_MS;
-    } else if (held != s_rep) {
-        s_rep = 0;
-    } else if (s_rep && now >= s_rep_at) {
-        step = s_rep;
-        s_rep_at = now + REPEAT_EVERY_MS;
+    const int way = (press & BTN_UP) || my < 0 ? -1 : (press & BTN_DOWN) || my > 0 ? 1 : 0;
+    int again = 0;
+    if (way) {
+        s_way = way;
+        s_again = now_ms() + REPEAT_AFTER_MS;
+    } else if (s_way && !((b & (s_way < 0 ? BTN_UP : BTN_DOWN)) || dy == s_way)) {
+        s_way = 0;
+    } else if (s_way && now_ms() >= s_again) {
+        again = s_way;
+        s_again = now_ms() + REPEAT_EACH_MS;
     }
     unlock();
-    if (step) menu_move(step);
+    if (way) menu_move(way, 0);
     else if ((press & BTN_LEFT) || mx < 0) menu_change(-1);
     else if ((press & BTN_RIGHT) || mx > 0) menu_change(1);
     else if ((press & (circle_confirms() ? BTN_CIRCLE : BTN_CROSS)) && on_action()) menu_change(1);
     else if (press & (BTN_CROSS | BTN_CIRCLE | BTN_START)) ps3_menu_close();
+    else if (again) menu_move(again, 1);
 }
