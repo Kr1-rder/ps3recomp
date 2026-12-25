@@ -113,6 +113,8 @@ static void test_pure(void)
 }
 
 /* Reports as cellPad hands them over while the menu is active. */
+static int s_escapes;
+static void escaped(void) { s_escapes++; }
 static void pad(uint32_t b) { if (ps3_menu_active()) ps3_menu_pad(b, 128, 128); }
 
 static void test_menu(void)
@@ -234,6 +236,54 @@ static void test_menu(void)
     s_hold_since = now_ms() - HOLD_MAX_MS - 1;
     pad(BTN_CIRCLE);
     CHECK(!ps3_menu_active());
+
+    /* up or down held on the pad goes on, by the D-pad or the stick, and stops at the end; let go, it stops */
+    CHECK(ps3_menu_key(0x70, 0) == 1);
+    const int cursor = s_cursor;
+    ps3_menu_pad(BTN_DOWN, 128, 128);   /* held as it opened */
+    s_again = 0;
+    ps3_menu_pad(BTN_DOWN, 128, 128);
+    CHECK(s_cursor == cursor);
+    for (int stick = 0; stick < 2; stick++) {
+        const uint32_t down = stick ? 0 : BTN_DOWN;
+        const int ly = stick ? 255 : 128;
+        s_cursor = 0;
+        ps3_menu_pad(0, 128, 128);
+        ps3_menu_pad(down, 128, ly);
+        CHECK(s_cursor == 1);
+        ps3_menu_pad(down, 128, ly);    /* not yet */
+        CHECK(s_cursor == 1 && s_again > now_ms());
+        s_again = 0;
+        ps3_menu_pad(down, 128, ly);
+        CHECK(s_cursor == 2 && s_again > now_ms());
+        for (int i = 0; i < s_n + 3; i++) { s_again = 0; ps3_menu_pad(down, 128, ly); }
+        CHECK(s_cursor == s_n - 1);
+        ps3_menu_pad(0, 128, 128);
+        s_again = 0;
+        ps3_menu_pad(0, 128, 128);
+        CHECK(s_cursor == s_n - 1);
+        ps3_menu_pad(down, 128, ly);    /* a new press goes round */
+        CHECK(s_cursor == 0);
+        ps3_menu_pad(0, 128, 128);
+    }
+    CHECK(ps3_menu_key(0x26, 1) == 1 && s_cursor == 0);    /* the keyboard's repeat stops too */
+    CHECK(ps3_menu_key(0x26, 0) == 1 && s_cursor == s_n - 1);
+    ps3_menu_pad(0, 0, 128);            /* left held: once, as before */
+    const int was = s_rev;
+    s_again = 0;
+    ps3_menu_pad(0, 0, 128);
+    CHECK((int)s_rev == was);
+    ps3_menu_pad(0, 128, 128);
+    CHECK(ps3_menu_key(0x27, 0) == 1);  /* and back */
+    s_cursor = cursor;
+
+    /* Esc as the port's own: a new press while the menu is closed, never the one that closed it */
+    ps3_menu_set_escape(escaped);
+    CHECK(ps3_menu_key(0x1B, 0) == 1 && ps3_menu_state() == 0 && s_escapes == 0);
+    CHECK(ps3_menu_key(0x1B, 1) == 1 && s_escapes == 0);
+    CHECK(ps3_menu_key(0x1B, 0) == 1 && s_escapes == 1);
+    ps3_menu_set_escape(NULL);
+    CHECK(ps3_menu_key(0x1B, 0) == 0 && s_escapes == 1);
 
     /* the hotkey closes it too; nothing changed, the file is left as it is */
     t = slurp(s_path);
