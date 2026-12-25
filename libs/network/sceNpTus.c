@@ -222,8 +222,9 @@ s32 sceNpTusDeleteMultiSlotVariable(SceNpTusCtx ctx, const u32* slotIds,
         return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
 
     for (u32 i = 0; i < slotNum; i++) {
-        if (slotIds[i] < SCE_NP_TUS_MAX_SLOT_NUM)
-            s_variables[slotIds[i]].valid = 0;
+        const u32 slot = vm_read32((u32)(uintptr_t)slotIds + i * 4u);
+        if (slot < SCE_NP_TUS_MAX_SLOT_NUM)
+            s_variables[slot].valid = 0;
     }
     return CELL_OK;
 }

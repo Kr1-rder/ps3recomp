@@ -28,6 +28,8 @@
 
 static u32 s_selected_user = EMU_USER_ID;
 
+s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8]);   /* cellSysutil.c */
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
@@ -83,9 +85,12 @@ s32 cellUserInfoSelectUser_ListSet(u32 listType,
     /* Auto-select the default user */
     s_selected_user = EMU_USER_ID;
 
-    /* Invoke callback immediately (synchronous selection) */
-    if (callback)
-        callback(CELL_OK, EMU_USER_ID, userdata);
+    /* The callback is a guest OPD, called from the title's next cellSysutilCheckCallback; calling it as a host
+     * function jumped into guest memory. */
+    if (callback) {
+        const u64 args[8] = { CELL_OK, EMU_USER_ID, (u32)(uintptr_t)userdata, 0, 0, 0, 0, 0 };
+        cellSysutilQueueGuestCallbackArgs((u32)(uintptr_t)callback, args);
+    }
 
     return CELL_OK;
 }

@@ -13,6 +13,10 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 typedef struct {
     char* section;
@@ -243,15 +247,34 @@ int ps3_settings_set(const char* section, const char* key, const char* value)
     return push_line(s_nlines, dup_s(line));
 }
 
+/* On Windows a virus scanner looking at the new file, or anything reading the old one, can refuse the replace for a
+ * moment: a few tries. */
+static int replace_file(const char* from, const char* to)
+{
+#ifdef _WIN32
+    for (int i = 0; i < 5; i++) {
+        if (i) Sleep(20);
+        if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+    }
+    return -1;
+#else
+    return rename(from, to);
+#endif
+}
+
+/* Written beside the file and moved over it: written in place, a crash or a full disk part way through left the
+ * player's settings cut short or empty. */
 int ps3_settings_save(const char* path)
 {
     if (!path || !*path) path = s_path;
     if (!*path) return -1;
-    FILE* f = fopen(path, "w");
+    char tmp[1100];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) return -1;
+    FILE* f = fopen(tmp, "w");
     if (!f) return -1;
     for (int i = 0; i < s_nlines; i++) fprintf(f, "%s\n", s_lines[i]);
     const int bad = ferror(f);
-    if (fclose(f) || bad) return -1;
+    if (fclose(f) || bad || replace_file(tmp, path)) { remove(tmp); return -1; }
     if (path != s_path) snprintf(s_path, sizeof s_path, "%s", path);
     return 0;
 }

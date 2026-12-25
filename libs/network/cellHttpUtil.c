@@ -173,28 +173,19 @@ s32 cellHttpUtilBuildUri(char* urlBuf, u32 urlBufSize,
     urlBuf = GUEST_PTR(urlBuf, char*);
     uri    = GUEST_PTR(uri, const CellHttpUtilUri*);
 
-    int n = snprintf(urlBuf, urlBufSize, "%s://%s",
-                     uri->scheme[0] ? uri->scheme : "http",
-                     uri->hostname);
-    if (n < 0) return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+    /* The port only when it is not the scheme's own. */
+    char port_text[16] = "";
+    const u32 default_port = (strcmp(uri->scheme, "https") == 0) ? 443 : 80;
+    if (port && port != default_port)
+        snprintf(port_text, sizeof port_text, ":%u", port);
 
-    /* Append port if non-default */
-    int default_port = (strcmp(uri->scheme, "https") == 0) ? 443 : 80;
-    if (port && port != (u32)default_port) {
-        n += snprintf(urlBuf + n, urlBufSize - n, ":%u", port);
-    }
-
-    /* Path */
-    n += snprintf(urlBuf + n, urlBufSize - n, "%s",
-                  uri->path[0] ? uri->path : "/");
-
-    /* Query */
-    if (uri->query[0])
-        n += snprintf(urlBuf + n, urlBufSize - n, "?%s", uri->query);
-
-    /* Fragment */
-    if (uri->fragment[0])
-        n += snprintf(urlBuf + n, urlBufSize - n, "#%s", uri->fragment);
+    /* In one call: added up part by part, a URL longer than the buffer took the write past its end. */
+    const int n = snprintf(urlBuf, urlBufSize, "%s://%s%s%s%s%s%s%s",
+                           uri->scheme[0] ? uri->scheme : "http", uri->hostname, port_text,
+                           uri->path[0] ? uri->path : "/",
+                           uri->query[0] ? "?" : "", uri->query,
+                           uri->fragment[0] ? "#" : "", uri->fragment);
+    if (n < 0 || (u32)n >= urlBufSize) return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
 
     if (written)
         vm_write32((u32)(uintptr_t)written, (u32)n);
@@ -353,6 +344,8 @@ s32 cellHttpUtilBase64Encode(char* out, u32 outSize,
 {
     if (!out || !data)
         return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+    out  = GUEST_PTR(out, char*);
+    data = GUEST_PTR(data, const u8*);
 
     u32 needed = ((dataSize + 2) / 3) * 4;
     if (needed >= outSize)
@@ -392,6 +385,8 @@ s32 cellHttpUtilBase64Decode(u8* out, u32 outSize,
 {
     if (!out || !encoded)
         return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+    out     = GUEST_PTR(out, u8*);
+    encoded = GUEST_PTR(encoded, const char*);
 
     u32 pos = 0;
     for (u32 i = 0; i < encodedLen; i += 4) {

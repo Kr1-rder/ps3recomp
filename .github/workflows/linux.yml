@@ -211,6 +211,42 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_trophy_abort libs/network/tests/test_trophy_abort.c libs/network/trophy_set.c
           /tmp/test_trophy_abort
 
+      # Trophy progress survives a save that cannot be written whole.
+      - name: Run the trophy save test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -ffunction-sections -fdata-sections -Wl,--gc-sections -o /tmp/test_trophy_save libs/network/tests/test_trophy_save.c libs/network/trophy_set.c
+          /tmp/test_trophy_save
+
+      # HTTP, SSL and NP calls take guest addresses and keep to their buffers.
+      - name: Run the HTTP and NP guest pointer test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -ffunction-sections -fdata-sections -Wl,--gc-sections -o /tmp/test_np_http_guest libs/network/tests/test_np_http_guest_pointers.c -lpthread
+          /tmp/test_np_http_guest
+
+      # A signaling frame longer than the receive buffer ends the connection.
+      - name: Run the signaling frame test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -ffunction-sections -fdata-sections -Wl,--gc-sections -o /tmp/test_np_signal_frame libs/network/tests/test_np_signal_frame.c
+          /tmp/test_np_signal_frame
+
+      # Dates outside the host's range, daylight saving and month checks.
+      - name: Run the cellRtc date test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -ffunction-sections -fdata-sections -Wl,--gc-sections -o /tmp/test_rtc_dates libs/system/tests/test_rtc_dates.c -lm
+          /tmp/test_rtc_dates
+
+      # Save backups: over 64 files, and a copy that fails.
+      - name: Run the save backup test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -ffunction-sections -fdata-sections -Wl,--gc-sections -o /tmp/test_savedata_backup libs/system/tests/test_savedata_backup.c -lpthread
+          /tmp/test_savedata_backup
+
+      # A failed big allocation, realloc's last bytes, strings over 1023 characters.
+      - name: Run the system heap and printf test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -ffunction-sections -fdata-sections -Wl,--gc-sections -o /tmp/test_prx_heap_printf libs/system/tests/test_prx_heap_printf.c -lpthread
+          /tmp/test_prx_heap_printf
+
       # The net-start dialog ends cancelled offline and connected with
       # PS3_NET_ONLINE=1, its result word big-endian.
       - name: Run the net-start dialog test

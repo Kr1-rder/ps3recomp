@@ -84,6 +84,16 @@ static int FS_STAT64(const char* p, fs_stat64_t* s)
 typedef struct stat fs_stat64_t;
 #endif
 
+/* A stream's own lock (stdio's calls take it too), for the steps on one that belong together: guest threads read,
+ * stat and AIO one fd at the same time. */
+#ifdef _WIN32
+#  define HOST_LOCKFILE(f)    _lock_file(f)
+#  define HOST_UNLOCKFILE(f)  _unlock_file(f)
+#else
+#  define HOST_LOCKFILE(f)    flockfile(f)
+#  define HOST_UNLOCKFILE(f)  funlockfile(f)
+#endif
+
 extern "C" uint8_t* vm_base;
 extern "C" void ppu_guest_caller(char* out, size_t n);
 extern "C" uint32_t ppu_vm_size;
@@ -103,6 +113,8 @@ extern "C" const char* ppu_vfs_root = ".";
 #define CELL_FS_EIO          (-2147418069)
 #define CELL_FS_ENOSYS       (-2147418109)   /* 0x80010003 */
 #define CELL_FS_EBADF        ((int32_t)0x8001002Au)
+#define CELL_FS_EINVAL       ((int32_t)0x80010002u)
+#define CELL_FS_ENOSPC       ((int32_t)0x80010023u)
 #define CELL_FS_S_IFDIR      0x4000u
 #define CELL_FS_S_IFREG      0x8000u
 #define CELL_FS_O_RDONLY     0
@@ -491,8 +503,25 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
     p[len - 1] = p[len - 1];
 }
 
+/* As much of [buf, buf + len) as lies in guest memory. Nothing for a buf at or past its end: `ppu_vm_size - buf`
+ * would wrap to about 2^64. */
+static inline uint64_t fs_clamp(uint32_t buf, uint64_t len)
+{
+    if (!ppu_vm_size) return len;
+    const uint64_t room = buf < ppu_vm_size ? ppu_vm_size - buf : 0;
+    return len < room ? len : room;
+}
+
+/* The read path's diagnostic switches, asked for once: getenv on every read is a locked walk of the environment. */
+struct FsReadDiag {
+    bool log, reads, all, path, toc;
+    FsReadDiag() : log(getenv("PS3_FSLOG")), reads(getenv("PS3_FSLOG_READS")), all(getenv("FS_READ_ALL")),
+                   path(getenv("FS_READ_PATH")), toc(getenv("PS3_FSLOG_TOC")) {}
+};
+
 static void cellFsRead(ppu_context* ctx)
 {
+    static const FsReadDiag diag;
     int fd          = (int)(uint32_t)ctx->gpr[3];
     uint32_t buf    = (uint32_t)ctx->gpr[4];
     uint64_t nbytes = ctx->gpr[5];
@@ -500,11 +529,15 @@ static void cellFsRead(ppu_context* ctx)
     FILE* f = fd_file(fd);
     if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     uint64_t raw_nbytes = ctx->gpr[5];
-    long fpos_before = ftell(f);
-    if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
+    nbytes = fs_clamp(buf, nbytes);
     fs_prefault(buf, nbytes);
+    HOST_LOCKFILE(f);
+    const long long fpos_before = (long long)FS_TELL64(f);
     fs_set_dir(fd, f, 1);
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
+    HOST_UNLOCKFILE(f);
+    uint8_t magic[4] = {0};                                  /* for the log lines below */
+    memcpy(magic, vm_base + buf, n < 4 ? n : 4);
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
      * a second, so it cannot be watched to its end -- truncating the stream makes
@@ -519,39 +552,39 @@ static void cellFsRead(ppu_context* ctx)
           if (!once++) fprintf(stderr, "[fs] PS3_FSLOG_EOF: fd=%d truncated at %ld bytes\n", fd, elim);
           n = 0;
       } }
-    if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] READ usm fd=%d nbytes=%llu -> %zu magic=%02X%02X%02X%02X pos=%ld lr=0x%08X\n", fd, (unsigned long long)nbytes, n, vm_base[buf], vm_base[buf+1], vm_base[buf+2], vm_base[buf+3], fpos_before, (uint32_t)ctx->lr);
+    if (g_fd_usm[fd] && diag.reads) fprintf(stderr, "[USMRD] READ usm fd=%d nbytes=%llu -> %zu magic=%02X%02X%02X%02X pos=%lld lr=0x%08X\n", fd, (unsigned long long)nbytes, n, magic[0], magic[1], magic[2], magic[3], fpos_before, (uint32_t)ctx->lr);
     /* PS3_FSLOG_READS=<fd>: log every read on one descriptor. PS3_FSLOG caps at 20
      * lines and they are all spent before a movie ever opens, so it cannot
      * answer "is the streamer reading the .avi". */
     { static int wfd = -2;
       if (wfd == -2) { const char* e = getenv("PS3_FSLOG_READS"); wfd = e ? atoi(e) : -1; }
       if (wfd >= 0 && fd == wfd)
-          fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%ld\n",
+          fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%lld\n",
                   fd, (unsigned long long)nbytes, n, fpos_before); }
-    if (getenv("PS3_FSLOG")) { static int _fd=0; if(PS3_LOG_FIRST(_fd, 20)) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%ld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,fpos_before,n,feof(f),ferror(f)); }
+    if (diag.log) { static int _fd=0; if(PS3_LOG_FIRST(_fd, 20)) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%lld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,fpos_before,n,feof(f),ferror(f)); }
 #ifdef _WIN32
-    if (getenv("PS3_FSLOG") && buf==0 && raw_nbytes>0x10000) { static int _b=0; if(_b++<2){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
+    if (diag.log && buf==0 && raw_nbytes>0x10000) { static int _b=0; if(_b++<2){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
 #endif
     /* Per-fd totals, not just the first 50 lines. The flat cap made "this file is
      * opened and never read" unfalsifiable: reads on a later-opened fd fall off
      * the end of the log and look identical to reads that never happen.
      * FS_READ_ALL=1 logs every read; otherwise a per-fd first-read line plus a
      * periodic summary is enough to tell the two apart. */
-    { static uint64_t tot=0; static int _n=0;
+    { static uint64_t tot=0; static int _n=0; static uint32_t reads=0;
       static uint64_t per_fd[64]; static uint32_t cnt_fd[64];
       tot+=n;
       if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
       int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
-      if(PS3_LOG_FIRST(_n, 50) || first_for_fd || getenv("FS_READ_ALL"))
+      if(PS3_LOG_FIRST(_n, 50) || first_for_fd || diag.all)
         fprintf(stderr,"[fs] read fd=%d nbytes=%llu -> %zu (magic=%02X%02X%02X%02X, total=%llu)%s\n",
-                fd,(unsigned long long)nbytes,n,vm_base[buf],vm_base[buf+1],vm_base[buf+2],vm_base[buf+3],
+                fd,(unsigned long long)nbytes,n,magic[0],magic[1],magic[2],magic[3],
                 (unsigned long long)tot, first_for_fd?"  <= FIRST READ ON THIS FD":"");
-      if (getenv("FS_READ_PATH") && fd>=0 && fd<64 && g_fd_path[fd][0])
+      if (diag.path && fd>=0 && fd<64 && g_fd_path[fd][0])
           fprintf(stderr, "        from %s\n", g_fd_path[fd]);
-      if ((_n % 2000)==0) { fprintf(stderr,"[fs] read summary after %d reads:",_n);
+      if ((++reads % 2000)==0) { fprintf(stderr,"[fs] read summary after %u reads:",reads);
           for (int i=0;i<64;i++) if (cnt_fd[i]) fprintf(stderr," fd%d=%ux/%lluB",i,cnt_fd[i],(unsigned long long)per_fd[i]);
           fprintf(stderr,"\n"); } }
-    if (getenv("PS3_FSLOG_TOC") && nbytes >= 50000) {  /* data.toc read -> who parses it? */
+    if (diag.toc && nbytes >= 50000) {  /* data.toc read -> who parses it? */
         fprintf(stderr, "[TOC] data.toc read into buf=0x%08X n=%zu; lr=0x%08llX; guest-stack RAs:\n", buf, n, (unsigned long long)ctx->lr);
         uint32_t sp = (uint32_t)ctx->gpr[1];
         for (uint32_t i = 0; i < 128 && sp + i*4 + 4 <= ppu_vm_size; i++) {
@@ -571,9 +604,20 @@ static void cellFsWrite(ppu_context* ctx)
     uint32_t nwr_ptr = (uint32_t)ctx->gpr[6];
     FILE* f = fd_file(fd);
     if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    nbytes = fs_clamp(buf, nbytes);
     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
+    HOST_LOCKFILE(f);
     fs_set_dir(fd, f, 2);
+    errno = 0;
     size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, f);
+    const int werr = n < nbytes ? errno : 0;
+    HOST_UNLOCKFILE(f);
+    if (n < nbytes) {
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 16))
+            fprintf(stderr, "[fs] write fd=%d: %zu of %llu bytes written (%s)\n",
+                    fd, n, (unsigned long long)nbytes, strerror(werr));
+    }
     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
     if (getenv("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
@@ -596,7 +640,7 @@ static void cellFsWrite(ppu_context* ctx)
         }
     }
     if (nwr_ptr) vm_write64(nwr_ptr, n);
-    ctx->gpr[3] = CELL_OK;
+    ctx->gpr[3] = werr == ENOSPC ? (uint64_t)(int64_t)CELL_FS_ENOSPC : (uint64_t)CELL_OK;
 }
 
 /* cellFsFGetBlockSize(int fd, u64* sector_size, u64* block_size)
@@ -655,9 +699,13 @@ static void cellFsLseek(ppu_context* ctx)
     if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] lseek fd=%d off=%lld whence=%u  (by %s)\n", fd, (long long)off, wh, w); }
+    if (wh > CELL_FS_SEEK_END) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EINVAL; return; }
     int worigin = (wh == CELL_FS_SEEK_END) ? SEEK_END : (wh == CELL_FS_SEEK_CUR) ? SEEK_CUR : SEEK_SET;
-    FS_SEEK64(f, off, worigin);
+    HOST_LOCKFILE(f);
+    const int bad = FS_SEEK64(f, off, worigin) != 0;   /* before the start of the file: the position stays */
     int64_t p = FS_TELL64(f);
+    HOST_UNLOCKFILE(f);
+    if (bad) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EINVAL; return; }
     if (pos_ptr) vm_write64(pos_ptr, (uint64_t)p);
     ctx->gpr[3] = CELL_OK;
 }
@@ -709,10 +757,19 @@ static void cellFsFstat(ppu_context* ctx)
     if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w); }
-    int64_t cur = FS_TELL64(f);
-    FS_SEEK64(f, 0, SEEK_END);
-    int64_t sz = FS_TELL64(f);
-    FS_SEEK64(f, cur, SEEK_SET);
+    /* The size from the file itself. Seeking to the end and back to ask for it moved the position the fd's other
+     * users share: a read or an AIO on another thread in between came from the end of the file. */
+    HOST_LOCKFILE(f);
+    if (g_fd_dir[fd] == 2) fflush(f);        /* bytes still in the stream's buffer count */
+    fs_stat64_t st;
+#ifdef _WIN32
+    const int bad = _fstat64(_fileno(f), &st);
+#else
+    const int bad = fstat(fileno(f), &st);
+#endif
+    HOST_UNLOCKFILE(f);
+    if (bad) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    int64_t sz = (int64_t)st.st_size;
     /* FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. Report a smaller size than the file
      * has. You Don't Know Jack reads a 100 KB archive whole but only probes
      * (open/fstat/close) its 500 KB and 2.4 MB ones; if that branch is driven
@@ -925,13 +982,9 @@ static void cellFsSdataOpenByFd(ppu_context* ctx)
 #ifdef _WIN32
 #  define HOST_FSEEK64(f,off) _fseeki64((f), (__int64)(off), SEEK_SET)
 #  define HOST_FTELL64(f)     _ftelli64(f)
-#  define HOST_LOCKFILE(f)    _lock_file(f)
-#  define HOST_UNLOCKFILE(f)  _unlock_file(f)
 #else
 #  define HOST_FSEEK64(f,off) fseeko((f), (off_t)(off), SEEK_SET)
 #  define HOST_FTELL64(f)     ftello(f)
-#  define HOST_LOCKFILE(f)    flockfile(f)
-#  define HOST_UNLOCKFILE(f)  funlockfile(f)
 #endif
 
 static uint32_t guest_be32(uint32_t a)
@@ -970,7 +1023,7 @@ static void cellFsAioRead(ppu_context* ctx)
     size_t n = 0;
     int32_t err = CELL_FS_ENOENT;
     if (FILE* f = fd_file(fd)) {
-        if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
+        size = fs_clamp(buf, size);
         fs_prefault(buf, size);
         /* AIO reads are absolute: they must not move the fd's own position,
          * and the guest issues them from several threads at once (FIOS media
@@ -1024,9 +1077,7 @@ static void cellFsAioWrite(ppu_context* ctx)
     size_t n = 0;
     int32_t err = CELL_FS_EBADF;
     if (FILE* f = fd_file(fd)) {
-        /* A buf at or past the end of guest memory has nothing to write:
-         * ppu_vm_size - buf would wrap to ~2^64 and fwrite read off the VM. */
-        if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = buf < ppu_vm_size ? ppu_vm_size - buf : 0;
+        size = fs_clamp(buf, size);
         fs_prefault(buf, size);
         /* Absolute, like the read: hold the stream lock across the seek, the
          * write and the seek back, so neither the fd's position nor another
